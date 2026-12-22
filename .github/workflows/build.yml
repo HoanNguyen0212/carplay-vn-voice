@@ -1,0 +1,73 @@
+name: CI — Tests & Rootless Deb Build
+
+on:
+  push:
+    branches: [ main ]
+    tags: [ 'v*' ]
+  workflow_dispatch:
+
+jobs:
+  unit-tests:
+    name: unit-tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Run C99 unit tests, shell checks, and privacy scan
+        run: sh tests/check.sh
+
+  build-rootless-deb:
+    name: build-rootless-deb
+    runs-on: macos-15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Theos build dependencies
+        run: brew install ldid make dpkg
+
+      - name: Setup Theos
+        uses: Randomblock1/theos-action@v1
+        with:
+          theos-src: https://github.com/theos/theos.git
+
+      - name: Setup iOS SDKs
+        run: |
+          set -eu
+          mkdir -p "$THEOS/sdks"
+          cd "$THEOS/sdks"
+          git clone --depth=1 https://github.com/theos/sdks.git temp_sdks
+          cp -R temp_sdks/*.sdk .
+          rm -rf temp_sdks
+          ls -la "$THEOS/sdks"
+
+      - name: Build rootless tweak .deb
+        run: |
+          set -eu
+          FINALPACKAGE=1 THEOS_PACKAGE_SCHEME=rootless THEOS_PACKAGE_COMPRESSION_TYPE=gzip make -C tweak package
+
+      - name: Verify .deb, Mach-O, and generate SHA256SUMS
+        run: |
+          set -eu
+          DEB_PATH=$(ls -1 tweak/packages/*iphoneos-arm64.deb | head -n 1)
+          echo "Built: $DEB_PATH"
+          dpkg-deb -I "$DEB_PATH"
+          dpkg-deb -c "$DEB_PATH"
+          TMP_EXT=$(mktemp -d)
+          trap 'rm -rf "$TMP_EXT"' EXIT
+          dpkg-deb -x "$DEB_PATH" "$TMP_EXT"
+          DYLIB=$(find "$TMP_EXT" -name 'CarPlayVNVoiceProbe.dylib' | head -n 1)
+          test -n "$DYLIB"
+          file "$DYLIB"
+          otool -L "$DYLIB"
+          mkdir -p dist
+          cp "$DEB_PATH" dist/
+          (cd dist && shasum -a 256 ./*.deb > SHA256SUMS)
+          cat dist/SHA256SUMS
+
+      - name: Upload rootless .deb artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: carplay-vn-voice-rootless-deb
+          path: dist/*

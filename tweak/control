@@ -1,0 +1,9 @@
+Package: com.hoan.carplayvnvoice
+Name: CarPlay VN Voice Probe
+Version: 0.1.0
+Architecture: iphoneos-arm64
+Description: Step 1 passive read-only CarPlay steering-wheel SiriActivation probe (no Siri/CarPlay behavior changes).
+Maintainer: HoanNguyen0212
+Author: HoanNguyen0212
+Section: Tweaks
+Depends: mobilesubstrate (>= 0.9.5000) | ellekit, firmware (>= 15.0)

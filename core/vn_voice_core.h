@@ -1,0 +1,86 @@
+#ifndef CPVN_VOICE_CORE_H
+#define CPVN_VOICE_CORE_H
+
+#include <stddef.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define CPVN_MAX_QUERY_LEN 512
+#define CPVN_VIDEO_ID_LEN 11
+
+typedef enum {
+    CPVN_INTENT_UNKNOWN = 0,
+    CPVN_INTENT_NAVIGATE,
+    CPVN_INTENT_NAV_STOP,
+    CPVN_INTENT_PLAY_YTMUSIC,
+    CPVN_INTENT_PLAY_YOUTUBE,
+    CPVN_INTENT_MEDIA_PAUSE,
+    CPVN_INTENT_MEDIA_PLAY,
+    CPVN_INTENT_MEDIA_NEXT,
+    CPVN_INTENT_MEDIA_PREV
+} cpvn_intent_t;
+
+typedef struct {
+    cpvn_intent_t intent;
+    char query[CPVN_MAX_QUERY_LEN];
+} cpvn_command_t;
+
+/* Return a static string name for an intent enum value. */
+const char *cpvn_intent_name(cpvn_intent_t intent);
+
+/*
+ * Parse a UTF-8 Vietnamese voice utterance into an intent and optional query.
+ * Handles accented and unaccented Vietnamese, mixed case, and surrounding
+ * whitespace/punctuation.
+ * Returns 0 on success (including CPVN_INTENT_UNKNOWN), -1 on NULL arguments.
+ */
+int cpvn_parse_command(const char *utterance, cpvn_command_t *out);
+
+/*
+ * Strict RFC-3986 percent-encoding for UTF-8 bytes.
+ * Returns written byte count (excluding NUL), or -1 on error / tiny buffer.
+ */
+int cpvn_url_encode(const char *src, char *dst, size_t dst_cap);
+
+/*
+ * Build Google Maps driving directions deep link:
+ *   comgooglemaps://?daddr=<encoded>&directionsmode=driving
+ * Returns written byte count (excluding NUL), or -1 on error / empty query.
+ */
+int cpvn_build_gmaps_url(const char *query, char *dst, size_t dst_cap);
+
+/*
+ * Build InnerTube WEB_REMIX JSON search body for music.youtube.com/youtubei/v1/search
+ * (hl=vi, gl=VN, optional songs-only filter when songs_only != 0).
+ * Returns written byte count (excluding NUL), or -1 on error / empty query.
+ */
+int cpvn_build_ytm_search_body(const char *query, int songs_only, char *dst, size_t dst_cap);
+
+/*
+ * Extract the first valid 11-character [A-Za-z0-9_-] "videoId" value from an
+ * InnerTube JSON response.
+ * Returns 0 on success, -1 if missing/invalid or cap < CPVN_VIDEO_ID_LEN + 1.
+ */
+int cpvn_extract_first_video_id(const char *json, char *video_id_out, size_t cap);
+
+/*
+ * Build YouTube Music watch URL: youtubemusic://watch?v=<id>
+ * Validates video_id is exactly 11 chars matching [A-Za-z0-9_-].
+ * Returns written byte count (excluding NUL), or -1 on invalid id / tiny buffer.
+ */
+int cpvn_build_ytm_watch_url(const char *video_id, char *dst, size_t dst_cap);
+
+/*
+ * Build YouTube watch URL: youtube://watch?v=<id>
+ * Validates video_id is exactly 11 chars matching [A-Za-z0-9_-].
+ * Returns written byte count (excluding NUL), or -1 on invalid id / tiny buffer.
+ */
+int cpvn_build_yt_watch_url(const char *video_id, char *dst, size_t dst_cap);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* CPVN_VOICE_CORE_H */

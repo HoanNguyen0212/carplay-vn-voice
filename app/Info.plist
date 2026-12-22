@@ -1,0 +1,55 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleDevelopmentRegion</key>
+	<string>vi</string>
+	<key>CFBundleDisplayName</key>
+	<string>CPVN Voice Helper</string>
+	<key>CFBundleExecutable</key>
+	<string>CarPlayVNVoiceHelper</string>
+	<key>CFBundleIdentifier</key>
+	<string>com.hoan.carplayvnvoice.helper</string>
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
+	<key>CFBundleName</key>
+	<string>CarPlayVNVoiceHelper</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleShortVersionString</key>
+	<string>0.1.0</string>
+	<key>CFBundleVersion</key>
+	<string>0.1.0</string>
+	<key>LSRequiresIPhoneOS</key>
+	<true/>
+	<key>MinimumOSVersion</key>
+	<string>15.0</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>Ứng dụng cần quyền microphone để nghe khẩu lệnh tiếng Việt qua CarPlay và tự động khôi phục âm thanh phát nhạc ngay sau khi kết thúc.</string>
+	<key>NSSpeechRecognitionUsageDescription</key>
+	<string>Ứng dụng sử dụng nhận diện giọng nói tiếng Việt ngay trên thiết bị (vi-VN) để chuyển khẩu lệnh thành điều hướng Google Maps hoặc phát nhạc YouTube Music.</string>
+	<key>CFBundleURLTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleTypeRole</key>
+			<string>Editor</string>
+			<key>CFBundleURLName</key>
+			<string>com.hoan.carplayvnvoice.helper</string>
+			<key>CFBundleURLSchemes</key>
+			<array>
+				<string>cpvnvoice</string>
+			</array>
+		</dict>
+	</array>
+	<key>LSApplicationQueriesSchemes</key>
+	<array>
+		<string>comgooglemaps</string>
+		<string>youtubemusic</string>
+		<string>youtube</string>
+	</array>
+	<key>UIBackgroundModes</key>
+	<array>
+		<string>audio</string>
+	</array>
+</dict>
+</plist>
