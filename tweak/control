@@ -1,6 +1,6 @@
 Package: com.hoan.carplayvnvoice
 Name: CarPlay VN Voice
-Version: 0.2.1
+Version: 0.2.2
 Architecture: iphoneos-arm64
 Description: Vietnamese voice control for CarPlay steering-wheel button (Google Maps, YouTube Music, media controls) with isolated rootless mobile voice daemon.
 Maintainer: HoanNguyen0212 <264761597+HoanNguyen0212@users.noreply.github.com>

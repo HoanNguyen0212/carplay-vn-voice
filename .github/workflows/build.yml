@@ -107,6 +107,7 @@ jobs:
           echo "$ENTS" | grep -q "com.apple.springboard.opensensitiveurl"
           echo "$ENTS" | grep -q "com.apple.mediaremote.send-commands"
           echo "$ENTS" | grep -q "com.apple.private.audio.allow-recording"
+          echo "$ENTS" | grep -q "com.apple.private.memorystatus"
           echo "Verified embedded entitlements and Info.plist section!"
 
           mkdir -p dist

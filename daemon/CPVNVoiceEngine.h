@@ -7,10 +7,13 @@ FOUNDATION_EXPORT NSString *const CPVNPrefsPath;
 FOUNDATION_EXPORT NSString *const CPVNStatePath;
 FOUNDATION_EXPORT NSString *const CPVNLogPath;
 FOUNDATION_EXPORT NSString *const CPVNOpenURLPath;
+FOUNDATION_EXPORT NSString *const CPVNCarPlayOpenURLPath;
 
 FOUNDATION_EXPORT const char *const CPVNNotifyTrigger;
 FOUNDATION_EXPORT const char *const CPVNNotifyCancel;
 FOUNDATION_EXPORT const char *const CPVNNotifyOpenURL;
+FOUNDATION_EXPORT const char *const CPVNNotifyCarPlayOpenURL;
+FOUNDATION_EXPORT const char *const CPVNNotifyCarPlayOpenURLAck;
 
 typedef struct {
     BOOL enabled;
@@ -37,8 +40,10 @@ FOUNDATION_EXPORT NSDictionary<NSString *, id> *CPVNConfigToDict(const CPVNConfi
 - (NSDictionary<NSString *, id> *)buildStatusReport;
 - (NSDictionary<NSString *, id> *)runSilentSpeechTest;
 - (NSDictionary<NSString *, id> *)executeUtterance:(NSString *)utterance dryRun:(BOOL)dryRun;
+- (NSDictionary<NSString *, id> *)dispatchURLString:(NSString *)urlStr;
 
 - (void)handleTrigger;
+- (void)handleTriggerAtMono:(double)arrivalMono;
 - (void)handleCancelWithReason:(NSString *)reason;
 - (void)shutdownForSignal:(int)sig;
 

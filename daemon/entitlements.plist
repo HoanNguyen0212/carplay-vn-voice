@@ -29,5 +29,7 @@
 	<true/>
 	<key>com.apple.private.audio.allow-recording</key>
 	<true/>
+	<key>com.apple.private.memorystatus</key>
+	<true/>
 </dict>
 </plist>

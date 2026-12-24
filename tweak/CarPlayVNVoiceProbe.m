@@ -13,7 +13,7 @@
 #import <stdlib.h>
 #import <string.h>
 
-#define CPVN_VERSION "0.2.1"
+#define CPVN_VERSION "0.2.2"
 #define CPVN_CARPLAY_BTN_STEERING 5
 #define CPVN_CARPLAY_BTN_LONGPRESS 6
 
@@ -23,10 +23,14 @@
 
 #define CPVN_PREFS_PATH "/var/jb/var/mobile/Library/Preferences/com.hoan.carplayvnvoice.plist"
 #define CPVN_OPENURL_PATH "/var/jb/tmp/carplay-vn-voice-openurl.txt"
+#define CPVN_CARPLAY_OPENURL_PATH "/var/jb/tmp/carplay-vn-voice-carplay-openurl.txt"
 #define CPVN_OPENURL_MAX_BYTES 2048u
 
 #define CPVN_NOTIFY_TRIGGER "com.hoan.carplayvnvoice.trigger"
+#define CPVN_NOTIFY_TRIGGER_TS "com.hoan.carplayvnvoice.trigger.ts"
 #define CPVN_NOTIFY_OPENURL "com.hoan.carplayvnvoice.openurl"
+#define CPVN_NOTIFY_CARPLAY_OPENURL "com.hoan.carplayvnvoice.carplay_openurl"
+#define CPVN_NOTIFY_CARPLAY_OPENURL_ACK "com.hoan.carplayvnvoice.carplay_openurl.ack"
 
 typedef struct {
     BOOL enabled;
@@ -45,6 +49,9 @@ static NSString *gProcessName = @"unknown";
 static BOOL gIsSpringBoard = NO;
 static BOOL gIsCarPlayApp = NO;
 static int gOpenURLNotifyToken = NOTIFY_TOKEN_INVALID;
+static int gCarPlayOpenURLNotifyToken = NOTIFY_TOKEN_INVALID;
+static int gCarPlayOpenURLAckToken = NOTIFY_TOKEN_INVALID;
+static int gTriggerTsToken = NOTIFY_TOKEN_INVALID;
 
 static BOOL gPrefsLoaded = NO;
 static struct timespec gPrefsMtime = { 0, 0 };
@@ -181,14 +188,46 @@ static double cpvn_monotonic_sec(void) {
     return (double)ts.tv_sec + ((double)ts.tv_nsec / 1e9);
 }
 
+static uint64_t cpvn_uptime_ms(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_UPTIME_RAW, &ts) != 0) {
+        return 0;
+    }
+    return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)(ts.tv_nsec / 1000000L);
+}
+
 static BOOL cpvn_post_trigger_debounced(double debounceSec) {
     double now = cpvn_monotonic_sec();
-    BOOL shouldPost = NO;
+    uint64_t nowMs = cpvn_uptime_ms();
+    uint64_t debounceMs = (debounceSec > 0.0) ? (uint64_t)(debounceSec * 1000.0) : 0ULL;
+    BOOL shouldPost = YES;
+    BOOL crossProcChecked = NO;
     pthread_mutex_lock(&gTriggerMutex);
-    if (!gHasTriggered || (now - gLastTriggerSec) >= debounceSec || now < gLastTriggerSec) {
+    if (gTriggerTsToken == NOTIFY_TOKEN_INVALID) {
+        int tok = NOTIFY_TOKEN_INVALID;
+        if (notify_register_check(CPVN_NOTIFY_TRIGGER_TS, &tok) == NOTIFY_STATUS_OK) {
+            gTriggerTsToken = tok;
+        }
+    }
+    if (gTriggerTsToken != NOTIFY_TOKEN_INVALID && nowMs > 0) {
+        uint64_t prevMs = 0;
+        if (notify_get_state(gTriggerTsToken, &prevMs) == NOTIFY_STATUS_OK) {
+            crossProcChecked = YES;
+            if (prevMs > 0 && nowMs >= prevMs && (nowMs - prevMs) < debounceMs) {
+                shouldPost = NO;
+            }
+        }
+    }
+    if (shouldPost && gHasTriggered && now >= gLastTriggerSec && (now - gLastTriggerSec) < debounceSec) {
+        shouldPost = NO;
+    }
+    (void)crossProcChecked;
+    if (shouldPost) {
         gHasTriggered = YES;
         gLastTriggerSec = now;
-        shouldPost = YES;
+        if (gTriggerTsToken != NOTIFY_TOKEN_INVALID && nowMs > 0) {
+            (void)notify_set_state(gTriggerTsToken, nowMs);
+        }
     }
     pthread_mutex_unlock(&gTriggerMutex);
     if (shouldPost) {
@@ -977,6 +1016,9 @@ static NSString *cpvn_allowed_scheme_for_url_string(NSString *raw) {
     if ([lower hasPrefix:@"comgooglemaps://"]) {
         return @"comgooglemaps";
     }
+    if ([lower hasPrefix:@"maps://"]) {
+        return @"maps";
+    }
     if ([lower hasPrefix:@"youtubemusic://"]) {
         return @"youtubemusic";
     }
@@ -1097,6 +1139,318 @@ static void cpvn_register_openurl_bridge(void) {
     cpvn_log([NSString stringWithFormat:@"OPENURL_BRIDGE registered=%d rc=%u", rc == NOTIFY_STATUS_OK ? 1 : 0, rc]);
 }
 
+/* ---- CarPlay.app native CARDashboard URL delivery bridge ---- */
+static void cpvn_carplay_openurl_ack(uint64_t seq, uint64_t code) {
+    if (gCarPlayOpenURLAckToken == NOTIFY_TOKEN_INVALID) {
+        int tok = NOTIFY_TOKEN_INVALID;
+        if (notify_register_check(CPVN_NOTIFY_CARPLAY_OPENURL_ACK, &tok) == NOTIFY_STATUS_OK) {
+            gCarPlayOpenURLAckToken = tok;
+        }
+    }
+    if (gCarPlayOpenURLAckToken != NOTIFY_TOKEN_INVALID) {
+        uint64_t packed = (seq << 2) | (code & 0x3ULL);
+        (void)notify_set_state(gCarPlayOpenURLAckToken, packed);
+    }
+}
+
+static id cpvn_carplay_dashboard_instance(void) {
+    UIApplication *app = [UIApplication sharedApplication];
+    if (!app) {
+        return nil;
+    }
+    SEL curDashSel = NSSelectorFromString(@"_currentDashboard");
+    if (curDashSel && [app respondsToSelector:curDashSel]) {
+        @try {
+            id dash = ((id (*)(id, SEL))objc_msgSend)(app, curDashSel);
+            if (dash) {
+                return dash;
+            }
+        } @catch (NSException *ex) {
+            (void)ex;
+        }
+    }
+    SEL dmSel = NSSelectorFromString(@"displayManager");
+    if (dmSel && [app respondsToSelector:dmSel]) {
+        @try {
+            id dm = ((id (*)(id, SEL))objc_msgSend)(app, dmSel);
+            SEL enumSel = NSSelectorFromString(@"enumerateEnvironmentsUsingBlock:");
+            Class dashCls = NSClassFromString(@"CARDashboard");
+            if (dm && dashCls && enumSel && [dm respondsToSelector:enumSel]) {
+                __block id found = nil;
+                void (^blk)(id) = ^(id env) {
+                    if (!found && env && [env isKindOfClass:dashCls]) {
+                        found = env;
+                    }
+                };
+                ((void (*)(id, SEL, id))objc_msgSend)(dm, enumSel, blk);
+                if (found) {
+                    return found;
+                }
+            }
+        } @catch (NSException *ex) {
+            (void)ex;
+        }
+    }
+    return nil;
+}
+
+static id cpvn_carplay_app_info_if_allowed(id appLib, SEL appInfoSel, id envCfg, SEL policySel, NSString *bundleId) {
+    if (!appLib || !appInfoSel || !bundleId || bundleId.length == 0) {
+        return nil;
+    }
+    id info = nil;
+    @try {
+        info = ((id (*)(id, SEL, id))objc_msgSend)(appLib, appInfoSel, bundleId);
+    } @catch (NSException *ex) {
+        (void)ex;
+        return nil;
+    }
+    if (!info) {
+        return nil;
+    }
+    if (!envCfg || !policySel || ![envCfg respondsToSelector:policySel]) {
+        return nil;
+    }
+    @try {
+        id policy = ((id (*)(id, SEL, id))objc_msgSend)(envCfg, policySel, info);
+        BOOL canDisplay = NO;
+        if (policy && cpvn_query_bool_getter(policy, @"canDisplayOnCarScreen", &canDisplay) && canDisplay) {
+            return info;
+        }
+    } @catch (NSException *ex) {
+        (void)ex;
+    }
+    return nil;
+}
+
+static void cpvn_handle_carplay_openurl_notify(void) {
+    int fd = open(CPVN_CARPLAY_OPENURL_PATH, O_RDONLY | O_NOFOLLOW);
+    if (fd < 0) {
+        cpvn_log(@"CARPLAY_OPENURL seq=0 scheme=none bundle=none ok=0 reason=open_failed");
+        return;
+    }
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0 || (uint64_t)st.st_size > CPVN_OPENURL_MAX_BYTES) {
+        close(fd);
+        (void)unlink(CPVN_CARPLAY_OPENURL_PATH);
+        cpvn_log(@"CARPLAY_OPENURL seq=0 scheme=none bundle=none ok=0 reason=bad_size_or_type");
+        return;
+    }
+    char buf[CPVN_OPENURL_MAX_BYTES + 1];
+    size_t total = 0;
+    while (total < CPVN_OPENURL_MAX_BYTES) {
+        ssize_t n = read(fd, buf + total, CPVN_OPENURL_MAX_BYTES - total);
+        if (n <= 0) {
+            break;
+        }
+        total += (size_t)n;
+    }
+    close(fd);
+    (void)unlink(CPVN_CARPLAY_OPENURL_PATH);
+    buf[total] = '\0';
+
+    if (total == 0) {
+        cpvn_log(@"CARPLAY_OPENURL seq=0 scheme=none bundle=none ok=0 reason=empty");
+        return;
+    }
+
+    char *nl = memchr(buf, '\n', total);
+    if (!nl || nl == buf) {
+        cpvn_log(@"CARPLAY_OPENURL seq=0 scheme=none bundle=none ok=0 reason=bad_format");
+        return;
+    }
+    *nl = '\0';
+    for (char *p = buf; *p != '\0'; p++) {
+        if (*p < '0' || *p > '9') {
+            cpvn_log(@"CARPLAY_OPENURL seq=0 scheme=none bundle=none ok=0 reason=bad_seq");
+            return;
+        }
+    }
+    char *endPtr = NULL;
+    unsigned long long seqULL = strtoull(buf, &endPtr, 10);
+    if (!endPtr || *endPtr != '\0' || seqULL == 0ULL || seqULL > 0x3FFFFFFFFFFFFFFFULL) {
+        cpvn_log(@"CARPLAY_OPENURL seq=0 scheme=none bundle=none ok=0 reason=bad_seq_range");
+        return;
+    }
+    uint64_t seq = (uint64_t)seqULL;
+
+    const char *urlStart = nl + 1;
+    size_t urlBytes = total - (size_t)(urlStart - buf);
+    NSString *rawURL = [[NSString alloc] initWithBytes:urlStart length:urlBytes encoding:NSUTF8StringEncoding];
+    NSString *trimmed = [rawURL stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    NSString *allowedScheme = cpvn_allowed_scheme_for_url_string(trimmed);
+    if (!allowedScheme) {
+        cpvn_carplay_openurl_ack(seq, 3ULL);
+        cpvn_log([NSString stringWithFormat:@"CARPLAY_OPENURL seq=%llu scheme=rejected bundle=none ok=0 reason=scheme_not_allowed", (unsigned long long)seq]);
+        return;
+    }
+    NSURL *url = [NSURL URLWithString:trimmed];
+    NSString *parsedScheme = [url.scheme lowercaseString];
+    if (!url || !parsedScheme || ![parsedScheme isEqualToString:allowedScheme]) {
+        cpvn_carplay_openurl_ack(seq, 3ULL);
+        cpvn_log([NSString stringWithFormat:@"CARPLAY_OPENURL seq=%llu scheme=%@ bundle=none ok=0 reason=invalid_url", (unsigned long long)seq, allowedScheme]);
+        return;
+    }
+
+    @try {
+        id dashboard = cpvn_carplay_dashboard_instance();
+        if (!dashboard) {
+            cpvn_carplay_openurl_ack(seq, 3ULL);
+            cpvn_log([NSString stringWithFormat:@"CARPLAY_OPENURL seq=%llu scheme=%@ bundle=none ok=0 reason=no_dashboard", (unsigned long long)seq, allowedScheme]);
+            return;
+        }
+        id appLib = cpvn_shared_instance(@"CARApplicationLibrary", @"sharedApplicationLibrary");
+        SEL appInfoSel = NSSelectorFromString(@"applicationInfoForBundleIdentifier:");
+        if (!appLib || !appInfoSel || ![appLib respondsToSelector:appInfoSel]) {
+            cpvn_carplay_openurl_ack(seq, 3ULL);
+            cpvn_log([NSString stringWithFormat:@"CARPLAY_OPENURL seq=%llu scheme=%@ bundle=none ok=0 reason=no_app_library", (unsigned long long)seq, allowedScheme]);
+            return;
+        }
+        SEL envCfgSel = NSSelectorFromString(@"environmentConfiguration");
+        id envCfg = (envCfgSel && [dashboard respondsToSelector:envCfgSel]) ? ((id (*)(id, SEL))objc_msgSend)(dashboard, envCfgSel) : nil;
+        SEL policySel = NSSelectorFromString(@"policyForApplicationInfo:");
+        if (!envCfg || !policySel || ![envCfg respondsToSelector:policySel]) {
+            cpvn_carplay_openurl_ack(seq, 3ULL);
+            cpvn_log([NSString stringWithFormat:@"CARPLAY_OPENURL seq=%llu scheme=%@ bundle=none ok=0 reason=no_policy", (unsigned long long)seq, allowedScheme]);
+            return;
+        }
+
+        NSString *preferredBundle = nil;
+        if ([allowedScheme isEqualToString:@"comgooglemaps"]) {
+            preferredBundle = @"com.google.Maps";
+        } else if ([allowedScheme isEqualToString:@"maps"]) {
+            preferredBundle = @"com.apple.Maps";
+        } else if ([allowedScheme isEqualToString:@"youtubemusic"]) {
+            preferredBundle = @"com.google.ios.youtubemusic";
+        }
+
+        NSString *resolvedBundle = nil;
+        id resolvedAppInfo = nil;
+        if (preferredBundle) {
+            id info = cpvn_carplay_app_info_if_allowed(appLib, appInfoSel, envCfg, policySel, preferredBundle);
+            if (info) {
+                resolvedAppInfo = info;
+                resolvedBundle = preferredBundle;
+            }
+        }
+        if (!resolvedAppInfo) {
+            id workspace = cpvn_shared_instance(@"LSApplicationWorkspace", @"defaultWorkspace");
+            SEL availSel = NSSelectorFromString(@"applicationsAvailableForOpeningURL:");
+            if (workspace && availSel && [workspace respondsToSelector:availSel]) {
+                NSArray *candidates = ((NSArray *(*)(id, SEL, id))objc_msgSend)(workspace, availSel, url);
+                if ([candidates isKindOfClass:[NSArray class]]) {
+                    SEL bidSel = NSSelectorFromString(@"bundleIdentifier");
+                    for (id proxy in candidates) {
+                        if (!proxy || !bidSel || ![proxy respondsToSelector:bidSel]) {
+                            continue;
+                        }
+                        id bidObj = ((id (*)(id, SEL))objc_msgSend)(proxy, bidSel);
+                        if (![bidObj isKindOfClass:[NSString class]]) {
+                            continue;
+                        }
+                        NSString *bid = (NSString *)bidObj;
+                        id info = cpvn_carplay_app_info_if_allowed(appLib, appInfoSel, envCfg, policySel, bid);
+                        if (info) {
+                            resolvedAppInfo = info;
+                            resolvedBundle = bid;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if (!resolvedAppInfo) {
+            cpvn_carplay_openurl_ack(seq, 2ULL);
+            cpvn_log([NSString stringWithFormat:@"CARPLAY_OPENURL seq=%llu scheme=%@ bundle=%@ ok=0 reason=not_carplay_app",
+                      (unsigned long long)seq, allowedScheme, preferredBundle ?: @"none"]);
+            return;
+        }
+
+        NSDictionary *settings = @{
+            @"CARActivationSettingURL": url,
+            @"CARActivationSettingAnimate": @1,
+            @"CARActivationSettingWaitForCommit": @YES
+        };
+        Class launchInfoCls = NSClassFromString(@"CARApplicationLaunchInfo");
+        SEL launchSel = NSSelectorFromString(@"launchInfoForApplication:withActivationSettings:");
+        if (!launchInfoCls || !launchSel || ![launchInfoCls respondsToSelector:launchSel]) {
+            cpvn_carplay_openurl_ack(seq, 3ULL);
+            cpvn_log([NSString stringWithFormat:@"CARPLAY_OPENURL seq=%llu scheme=%@ bundle=%@ ok=0 reason=no_launch_info_cls",
+                      (unsigned long long)seq, allowedScheme, resolvedBundle ?: @"none"]);
+            return;
+        }
+        id launchInfo = ((id (*)(Class, SEL, id, id))objc_msgSend)(launchInfoCls, launchSel, resolvedAppInfo, settings);
+        if (!launchInfo) {
+            cpvn_carplay_openurl_ack(seq, 3ULL);
+            cpvn_log([NSString stringWithFormat:@"CARPLAY_OPENURL seq=%llu scheme=%@ bundle=%@ ok=0 reason=launch_info_nil",
+                      (unsigned long long)seq, allowedScheme, resolvedBundle ?: @"none"]);
+            return;
+        }
+
+        Class eventCls = NSClassFromString(@"CAREvent");
+        SEL eventSel = NSSelectorFromString(@"eventWithType:context:");
+        SEL handleSel = NSSelectorFromString(@"handleEvent:");
+        if (!eventCls || !eventSel || ![eventCls respondsToSelector:eventSel] || !handleSel || ![dashboard respondsToSelector:handleSel]) {
+            cpvn_carplay_openurl_ack(seq, 3ULL);
+            cpvn_log([NSString stringWithFormat:@"CARPLAY_OPENURL seq=%llu scheme=%@ bundle=%@ ok=0 reason=no_event_api",
+                      (unsigned long long)seq, allowedScheme, resolvedBundle ?: @"none"]);
+            return;
+        }
+
+        SEL sessSel = NSSelectorFromString(@"session");
+        if (sessSel && [envCfg respondsToSelector:sessSel]) {
+            @try {
+                id session = ((id (*)(id, SEL))objc_msgSend)(envCfg, sessSel);
+                SEL takeSel = NSSelectorFromString(@"takeScreenForClient:reason:");
+                if (session && takeSel && [session respondsToSelector:takeSel]) {
+                    ((void (*)(id, SEL, id, id))objc_msgSend)(session, takeSel, @"com.apple.CarPlayApp", @"iOS UI requested");
+                }
+            } @catch (NSException *ex) {
+                (void)ex;
+            }
+        }
+
+        id event = ((id (*)(Class, SEL, NSInteger, id))objc_msgSend)(eventCls, eventSel, (NSInteger)4, launchInfo);
+        if (!event) {
+            cpvn_carplay_openurl_ack(seq, 3ULL);
+            cpvn_log([NSString stringWithFormat:@"CARPLAY_OPENURL seq=%llu scheme=%@ bundle=%@ ok=0 reason=event_nil",
+                      (unsigned long long)seq, allowedScheme, resolvedBundle ?: @"none"]);
+            return;
+        }
+        ((void (*)(id, SEL, id))objc_msgSend)(dashboard, handleSel, event);
+        cpvn_carplay_openurl_ack(seq, 1ULL);
+        cpvn_log([NSString stringWithFormat:@"CARPLAY_OPENURL seq=%llu scheme=%@ bundle=%@ ok=1 reason=dispatched",
+                  (unsigned long long)seq, allowedScheme, resolvedBundle ?: @"none"]);
+    } @catch (NSException *ex) {
+        cpvn_carplay_openurl_ack(seq, 3ULL);
+        cpvn_log([NSString stringWithFormat:@"CARPLAY_OPENURL seq=%llu scheme=%@ bundle=none ok=0 reason=exception ex=%@",
+                  (unsigned long long)seq, allowedScheme, ex.name ?: @"?"]);
+    }
+}
+
+static void cpvn_register_carplay_openurl_bridge(void) {
+    if (!gIsCarPlayApp || gCarPlayOpenURLNotifyToken != NOTIFY_TOKEN_INVALID) {
+        return;
+    }
+    if (gCarPlayOpenURLAckToken == NOTIFY_TOKEN_INVALID) {
+        int tok = NOTIFY_TOKEN_INVALID;
+        if (notify_register_check(CPVN_NOTIFY_CARPLAY_OPENURL_ACK, &tok) == NOTIFY_STATUS_OK) {
+            gCarPlayOpenURLAckToken = tok;
+        }
+    }
+    uint32_t rc = notify_register_dispatch(CPVN_NOTIFY_CARPLAY_OPENURL,
+                                           &gCarPlayOpenURLNotifyToken,
+                                           dispatch_get_main_queue(),
+                                           ^(int token) {
+                                               (void)token;
+                                               @autoreleasepool {
+                                                   cpvn_handle_carplay_openurl_notify();
+                                               }
+                                           });
+    cpvn_log([NSString stringWithFormat:@"CARPLAY_OPENURL_BRIDGE registered=%d rc=%u ack_ok=%d",
+              rc == NOTIFY_STATUS_OK ? 1 : 0, rc, gCarPlayOpenURLAckToken != NOTIFY_TOKEN_INVALID ? 1 : 0]);
+}
+
 static void cpvn_install_tweak(void) {
     /* Dynamic load SiriActivation & CarPlay without link-time dependencies */
     void *siriHandle = dlopen("/System/Library/PrivateFrameworks/SiriActivation.framework/SiriActivation", RTLD_LAZY | RTLD_NOLOAD);
@@ -1149,6 +1503,9 @@ static void cpvn_install_tweak(void) {
             cpvn_hook_sas_handle_act_req_state(sasCls);
         }
         cpvn_register_openurl_bridge();
+    }
+    if (gIsCarPlayApp) {
+        cpvn_register_carplay_openurl_bridge();
     }
 }
 

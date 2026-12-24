@@ -1,6 +1,9 @@
 #import <Foundation/Foundation.h>
+#import <dlfcn.h>
+#import <errno.h>
 #import <notify.h>
 #import <signal.h>
+#import <stdint.h>
 #import <stdio.h>
 #import <string.h>
 #import <unistd.h>
@@ -33,6 +36,7 @@ static void CPVNPrintUsage(const char *argv0) {
             "  probe                Read-only environment & capability JSON\n"
             "  status               Print config and daemon state JSON\n"
             "  test-stt             Silent SFSpeechRecognizer auth/callback check JSON\n"
+            "  test-openurl <url>   Dispatch allowlisted URL (CarPlay dashboard first)\n"
             "  dry-run <utterance>  Parse intent & resolve URL without launching\n"
             "  exec <utterance>     Parse and execute intent immediately\n"
             "  trigger              Post %s\n"
@@ -51,9 +55,24 @@ static NSString *CPVNJoinArgs(int argc, const char *argv[], int startIdx) {
     return [parts componentsJoinedByString:@" "];
 }
 
+typedef int (*cpvn_memorystatus_control_fn)(uint32_t command, int32_t pid, uint32_t flags, void *buffer, size_t buffersize);
+
+static void CPVNRaiseJetsamLimitMB(uint32_t limitMB) {
+    cpvn_memorystatus_control_fn memctl = (cpvn_memorystatus_control_fn)dlsym(RTLD_DEFAULT, "memorystatus_control");
+    if (!memctl) {
+        CPVNAppendLog([NSString stringWithFormat:@"jetsam_limit_set mb=%u rc=-1 errno=0 reason=symbol_missing", limitMB]);
+        return;
+    }
+    errno = 0;
+    int rc = memctl(6u /* MEMORYSTATUS_CMD_SET_JETSAM_TASK_LIMIT */, (int32_t)getpid(), limitMB, NULL, 0u);
+    int savedErr = errno;
+    CPVNAppendLog([NSString stringWithFormat:@"jetsam_limit_set mb=%u rc=%d errno=%d", limitMB, rc, savedErr]);
+}
+
 static int CPVNRunDaemon(CPVNVoiceEngine *engine) {
     CPVNAppendLog([NSString stringWithFormat:@"daemon_start v%@ uid=%u euid=%u pid=%d",
                    CPVNVersionString, (unsigned int)getuid(), (unsigned int)geteuid(), (int)getpid()]);
+    CPVNRaiseJetsamLimitMB(48u);
 
     dispatch_queue_t sigQueue = dispatch_queue_create("com.hoan.carplayvnvoice.signals", DISPATCH_QUEUE_SERIAL);
     signal(SIGTERM, SIG_IGN);
@@ -75,12 +94,14 @@ static int CPVNRunDaemon(CPVNVoiceEngine *engine) {
 
     int triggerToken = NOTIFY_TOKEN_INVALID;
     int cancelToken = NOTIFY_TOKEN_INVALID;
+    dispatch_queue_t triggerIngressQueue = dispatch_queue_create("com.hoan.carplayvnvoice.trigger_ingress", DISPATCH_QUEUE_SERIAL);
     dispatch_queue_t notifyQueue = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
 
-    uint32_t rcTrig = notify_register_dispatch(CPVNNotifyTrigger, &triggerToken, notifyQueue, ^(int token) {
+    uint32_t rcTrig = notify_register_dispatch(CPVNNotifyTrigger, &triggerToken, triggerIngressQueue, ^(int token) {
         (void)token;
+        double arrivalMono = CPVNMonotonicSeconds();
         @autoreleasepool {
-            [engine handleTrigger];
+            [engine handleTriggerAtMono:arrivalMono];
         }
     });
     uint32_t rcCancel = notify_register_dispatch(CPVNNotifyCancel, &cancelToken, notifyQueue, ^(int token) {
@@ -122,6 +143,16 @@ int main(int argc, const char *argv[]) {
             NSDictionary *res = [engine runSilentSpeechTest];
             CPVNPrintJSON(res);
             return [res[@"auth_rejected_1700"] boolValue] ? 1 : 0;
+        }
+        if (strcmp(cmd, "test-openurl") == 0) {
+            if (argc < 3) {
+                fprintf(stderr, "{\"error\":\"missing_url\"}\n");
+                return 2;
+            }
+            NSString *urlStr = CPVNJoinArgs(argc, argv, 2);
+            NSDictionary *res = [engine dispatchURLString:urlStr];
+            CPVNPrintJSON(res);
+            return [res[@"ok"] boolValue] ? 0 : 1;
         }
         if (strcmp(cmd, "dry-run") == 0) {
             if (argc < 3) {

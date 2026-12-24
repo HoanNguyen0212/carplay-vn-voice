@@ -2,6 +2,17 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.2.2] - 2026-12-24
+
+### Fixed
+- Eliminated double-trigger self-cancellation across CarPlay and SpringBoard by adding cross-process debounce state (`com.hoan.carplayvnvoice.trigger.ts` via `CLOCK_UPTIME_RAW` milliseconds), capturing trigger arrival time on a dedicated lightweight serial `triggerIngressQueue`, ignoring triggers during `starting`/`processing`, and requiring `>= 1.2s` elapsed listening time (plus debounce) before allowing toggle-cancel.
+- Added native CarPlay `CARDashboard` URL delivery bridge (`com.hoan.carplayvnvoice.carplay_openurl` / `.ack`) using verified iOS 15.8.8 `CarPlay.app` APIs (`_currentDashboard`/`displayManager`, `CARApplicationLibrary`, `policyForApplicationInfo:` + `canDisplayOnCarScreen`, `CARApplicationLaunchInfo` with `CARActivationSettingURL`, `CAREvent` type `4`, optional `takeScreenForClient:reason:`) with allowlisted `comgooglemaps://`, `maps://`, `youtubemusic://`, and `youtube://` and automatic fallback to `direct_workspace` / SpringBoard bridge.
+- Fixed `audio_deactivate_err code=560030580` (`AVAudioSessionErrorCodeIsBusy`) and CarAudio speaker routing by detecting `CarAudio`/`BluetoothHFP` before setting `PlayAndRecord` (only enabling `DefaultToSpeaker` when neither is present), stopping/clearing `AVAudioPlayer` before installing the mic tap and during teardown, resetting `AVAudioEngine`, switching to `Playback` (`DuckOthers`) for post-capture chimes/TTS, waiting for Vietnamese TTS via `AVSpeechSynthesizerDelegate` (capped at `2.2s`), and retrying `setActive:NO` once after `150ms` on code `560030580`.
+- Added `com.apple.private.memorystatus` entitlement and runtime `memorystatus_control(MEMORYSTATUS_CMD_SET_JETSAM_TASK_LIMIT, getpid(), 48, NULL, 0)` call in `carplay-vn-voiced --daemon` so Jetsam memory limit actually rises to `48` MB on iOS 15 Dopamine.
+
+### Added
+- `carplay-vn-voice-ctl test-openurl <url>` CLI subcommand for testing allowlisted CarPlay/fallback URL delivery.
+
 ## [0.2.1] - 2026-12-24
 
 ### Fixed

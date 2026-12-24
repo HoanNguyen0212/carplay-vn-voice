@@ -21,16 +21,19 @@
 #define M_PI 3.14159265358979323846
 #endif
 
-NSString *const CPVNVersionString = @"0.2.1";
+NSString *const CPVNVersionString = @"0.2.2";
 NSString *const CPVNPrefsPath = @"/var/jb/var/mobile/Library/Preferences/com.hoan.carplayvnvoice.plist";
 NSString *const CPVNStatePath = @"/var/jb/tmp/carplay-vn-voice-state.json";
 NSString *const CPVNLogPath = @"/var/jb/tmp/carplay-vn-voice-daemon.log";
 static NSString *const CPVNLogOldPath = @"/var/jb/tmp/carplay-vn-voice-daemon.log.1";
 NSString *const CPVNOpenURLPath = @"/var/jb/tmp/carplay-vn-voice-openurl.txt";
+NSString *const CPVNCarPlayOpenURLPath = @"/var/jb/tmp/carplay-vn-voice-carplay-openurl.txt";
 
 const char *const CPVNNotifyTrigger = "com.hoan.carplayvnvoice.trigger";
 const char *const CPVNNotifyCancel = "com.hoan.carplayvnvoice.cancel";
 const char *const CPVNNotifyOpenURL = "com.hoan.carplayvnvoice.openurl";
+const char *const CPVNNotifyCarPlayOpenURL = "com.hoan.carplayvnvoice.carplay_openurl";
+const char *const CPVNNotifyCarPlayOpenURLAck = "com.hoan.carplayvnvoice.carplay_openurl.ack";
 
 static const uint64_t kCPVNMaxLogBytes = 256u * 1024u;
 static const uint32_t kMRPlay = 0;
@@ -124,6 +127,7 @@ static NSString *CPVNAllowedScheme(NSString *urlStr) {
     }
     NSString *lower = [urlStr lowercaseString];
     if ([lower hasPrefix:@"comgooglemaps://"]) return @"comgooglemaps";
+    if ([lower hasPrefix:@"maps://"]) return @"maps";
     if ([lower hasPrefix:@"youtubemusic://"]) return @"youtubemusic";
     if ([lower hasPrefix:@"youtube://"]) return @"youtube";
     return nil;
@@ -311,15 +315,18 @@ typedef NS_ENUM(NSInteger, CPVNVoiceState) {
     CPVNVoiceStateProcessing = 3
 };
 
-@interface CPVNVoiceEngine ()
+@interface CPVNVoiceEngine () <AVSpeechSynthesizerDelegate>
 @property (nonatomic, strong) dispatch_queue_t workQueue;
 @property (nonatomic, assign) CPVNVoiceState state;
 @property (nonatomic, assign) uint64_t sessionSeq;
 @property (nonatomic, assign) double lastTriggerMono;
 @property (nonatomic, assign) BOOL hasTriggered;
 @property (nonatomic, assign) double sessionStartMono;
+@property (nonatomic, assign) double listeningStartedMono;
 @property (nonatomic, assign) BOOL sessionFinishing;
 @property (nonatomic, assign) BOOL tapInstalled;
+@property (nonatomic, assign) uint64_t openURLSeq;
+@property (nonatomic, assign) int carPlayOpenURLAckToken;
 
 @property (nonatomic, strong, nullable) SFSpeechRecognizer *speechRecognizer;
 @property (nonatomic, strong, nullable) SFSpeechAudioBufferRecognitionRequest *recognitionRequest;
@@ -327,6 +334,8 @@ typedef NS_ENUM(NSInteger, CPVNVoiceState) {
 @property (nonatomic, strong, nullable) AVAudioEngine *audioEngine;
 @property (nonatomic, strong, nullable) AVAudioPlayer *audioPlayer;
 @property (nonatomic, strong, nullable) AVSpeechSynthesizer *synthesizer;
+@property (nonatomic, strong, nullable) dispatch_semaphore_t ttsDoneSem;
+@property (nonatomic, strong, nullable) AVSpeechUtterance *ttsActiveUtterance;
 @property (nonatomic, copy, nullable) NSString *bestTranscript;
 
 @property (nonatomic, strong, nullable) dispatch_source_t noSpeechTimer;
@@ -349,12 +358,19 @@ typedef NS_ENUM(NSInteger, CPVNVoiceState) {
         _state = CPVNVoiceStateIdle;
         _cachedPrefs = CPVNDefaultConfig();
         _prefsSize = -1;
+        _openURLSeq = ((uint64_t)(CPVNMonotonicSeconds() * 1000.0)) & 0x3FFFFFFFFFFFFFFFULL;
+        if (_openURLSeq == 0) _openURLSeq = 1;
+        _carPlayOpenURLAckToken = NOTIFY_TOKEN_INVALID;
         pthread_mutex_init(&_prefsMutex, NULL);
     }
     return self;
 }
 
 - (void)dealloc {
+    if (_carPlayOpenURLAckToken != NOTIFY_TOKEN_INVALID) {
+        notify_cancel(_carPlayOpenURLAckToken);
+        _carPlayOpenURLAckToken = NOTIFY_TOKEN_INVALID;
+    }
     pthread_mutex_destroy(&_prefsMutex);
 }
 
@@ -549,6 +565,7 @@ typedef NS_ENUM(NSInteger, CPVNVoiceState) {
         },
         @"url_schemes": @{
             @"comgooglemaps": @(CPVNCanOpenSchemeViaWorkspace(@"comgooglemaps")),
+            @"maps": @(CPVNCanOpenSchemeViaWorkspace(@"maps")),
             @"youtubemusic": @(CPVNCanOpenSchemeViaWorkspace(@"youtubemusic")),
             @"youtube": @(CPVNCanOpenSchemeViaWorkspace(@"youtube"))
         },
@@ -774,7 +791,87 @@ typedef NS_ENUM(NSInteger, CPVNVoiceState) {
     return nil;
 }
 
-/* ---- URL dispatch (direct workspace, fallback atomic bridge to SpringBoard) ---- */
+/* ---- URL dispatch (CarPlay CARDashboard first, fallback direct workspace -> SpringBoard bridge) ---- */
+- (nullable NSDictionary<NSString *, id> *)dispatchURLStringViaCarPlay:(NSString *)urlStr scheme:(NSString *)scheme {
+    uint64_t seq = 0;
+    int ackTok = NOTIFY_TOKEN_INVALID;
+    @synchronized (self) {
+        self.openURLSeq = (self.openURLSeq + 1ULL) & 0x3FFFFFFFFFFFFFFFULL;
+        if (self.openURLSeq == 0ULL) {
+            self.openURLSeq = 1ULL;
+        }
+        seq = self.openURLSeq;
+        if (self.carPlayOpenURLAckToken == NOTIFY_TOKEN_INVALID) {
+            int tok = NOTIFY_TOKEN_INVALID;
+            if (notify_register_check(CPVNNotifyCarPlayOpenURLAck, &tok) == NOTIFY_STATUS_OK) {
+                self.carPlayOpenURLAckToken = tok;
+            }
+        }
+        ackTok = self.carPlayOpenURLAckToken;
+    }
+    if (ackTok == NOTIFY_TOKEN_INVALID) {
+        CPVNAppendLog([NSString stringWithFormat:@"openurl_carplay_fallback scheme=%@ reason=ack_register_failed", scheme]);
+        return nil;
+    }
+
+    NSString *payload = [NSString stringWithFormat:@"%llu\n%@\n", (unsigned long long)seq, urlStr];
+    NSData *bytes = [payload dataUsingEncoding:NSUTF8StringEncoding];
+    if (!bytes || bytes.length == 0 || bytes.length > 2048) {
+        CPVNAppendLog([NSString stringWithFormat:@"openurl_carplay_fallback scheme=%@ reason=bad_payload_len", scheme]);
+        return nil;
+    }
+
+    NSString *tmpPath = [NSString stringWithFormat:@"/var/jb/tmp/.carplay-vn-voice-carplay-openurl.%d.tmp", (int)getpid()];
+    const char *cTmp = tmpPath.fileSystemRepresentation;
+    const char *cDst = CPVNCarPlayOpenURLPath.fileSystemRepresentation;
+    int fd = open(cTmp, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0644);
+    if (fd < 0) {
+        CPVNAppendLog([NSString stringWithFormat:@"openurl_carplay_fallback scheme=%@ reason=open_tmp_failed", scheme]);
+        return nil;
+    }
+    ssize_t written = write(fd, bytes.bytes, bytes.length);
+    close(fd);
+    if (written != (ssize_t)bytes.length) {
+        (void)unlink(cTmp);
+        CPVNAppendLog([NSString stringWithFormat:@"openurl_carplay_fallback scheme=%@ reason=write_failed", scheme]);
+        return nil;
+    }
+    (void)chmod(cTmp, 0644);
+    if (rename(cTmp, cDst) != 0) {
+        (void)unlink(cTmp);
+        CPVNAppendLog([NSString stringWithFormat:@"openurl_carplay_fallback scheme=%@ reason=rename_failed", scheme]);
+        return nil;
+    }
+
+    uint32_t postRc = notify_post(CPVNNotifyCarPlayOpenURL);
+    if (postRc != NOTIFY_STATUS_OK) {
+        CPVNAppendLog([NSString stringWithFormat:@"openurl_carplay_fallback scheme=%@ reason=notify_post_failed rc=%u", scheme, postRc]);
+        return nil;
+    }
+
+    double deadline = CPVNMonotonicSeconds() + 0.50;
+    while (CPVNMonotonicSeconds() < deadline) {
+        usleep(25000);
+        uint64_t ackState = 0;
+        if (notify_get_state(ackTok, &ackState) == NOTIFY_STATUS_OK && (ackState >> 2) == seq) {
+            uint64_t code = ackState & 0x3ULL;
+            if (code == 1ULL) {
+                CPVNAppendLog([NSString stringWithFormat:@"openurl scheme=%@ method=carplay_dashboard ok=1", scheme]);
+                return @{ @"ok": @YES, @"method": @"carplay_dashboard", @"scheme": scheme };
+            }
+            if (code == 2ULL) {
+                CPVNAppendLog([NSString stringWithFormat:@"openurl_carplay_fallback scheme=%@ reason=not_carplay_app", scheme]);
+                return nil;
+            }
+            CPVNAppendLog([NSString stringWithFormat:@"openurl_carplay_fallback scheme=%@ reason=failed code=%llu", scheme, (unsigned long long)code]);
+            return nil;
+        }
+    }
+
+    CPVNAppendLog([NSString stringWithFormat:@"openurl_carplay_fallback scheme=%@ reason=timeout", scheme]);
+    return nil;
+}
+
 - (NSDictionary<NSString *, id> *)dispatchURLString:(NSString *)urlStr {
     NSString *scheme = CPVNAllowedScheme(urlStr);
     if (!scheme) {
@@ -787,7 +884,13 @@ typedef NS_ENUM(NSInteger, CPVNVoiceState) {
         return @{ @"ok": @NO, @"method": @"none", @"reason": @"invalid_url" };
     }
 
-    /* 1. Try LSApplicationWorkspace openSensitiveURL:withOptions: directly */
+    /* 1. Try native CarPlay CARDashboard bridge first */
+    NSDictionary<NSString *, id> *carPlayRes = [self dispatchURLStringViaCarPlay:urlStr scheme:scheme];
+    if (carPlayRes && [carPlayRes[@"ok"] boolValue]) {
+        return carPlayRes;
+    }
+
+    /* 2. Fallback: LSApplicationWorkspace openSensitiveURL:withOptions: directly */
     @try {
         id ws = CPVNWorkspace();
         SEL openSel = NSSelectorFromString(@"openSensitiveURL:withOptions:");
@@ -865,7 +968,37 @@ typedef NS_ENUM(NSInteger, CPVNVoiceState) {
     [player play];
 }
 
-- (void)speakVietnameseIfAvailable:(NSString *)text config:(const CPVNConfig *)cfg {
+- (void)speechSynthesizer:(AVSpeechSynthesizer *)synthesizer didFinishSpeechUtterance:(AVSpeechUtterance *)utterance {
+    (void)synthesizer;
+    dispatch_semaphore_t sem = nil;
+    @synchronized (self) {
+        if (self.ttsActiveUtterance == utterance && self.ttsDoneSem != nil) {
+            sem = self.ttsDoneSem;
+            self.ttsDoneSem = nil;
+            self.ttsActiveUtterance = nil;
+        }
+    }
+    if (sem) {
+        dispatch_semaphore_signal(sem);
+    }
+}
+
+- (void)speechSynthesizer:(AVSpeechSynthesizer *)synthesizer didCancelSpeechUtterance:(AVSpeechUtterance *)utterance {
+    (void)synthesizer;
+    dispatch_semaphore_t sem = nil;
+    @synchronized (self) {
+        if (self.ttsActiveUtterance == utterance && self.ttsDoneSem != nil) {
+            sem = self.ttsDoneSem;
+            self.ttsDoneSem = nil;
+            self.ttsActiveUtterance = nil;
+        }
+    }
+    if (sem) {
+        dispatch_semaphore_signal(sem);
+    }
+}
+
+- (void)speakVietnameseAndWait:(NSString *)text config:(const CPVNConfig *)cfg maxWaitSec:(double)maxSec {
     if (!cfg || !cfg->ttsConfirmation || !text || text.length == 0) {
         return;
     }
@@ -876,10 +1009,33 @@ typedef NS_ENUM(NSInteger, CPVNVoiceState) {
     if (!self.synthesizer) {
         self.synthesizer = [[AVSpeechSynthesizer alloc] init];
     }
+    self.synthesizer.delegate = self;
+    if (self.synthesizer.isSpeaking) {
+        [self.synthesizer stopSpeakingAtBoundary:AVSpeechBoundaryImmediate];
+    }
     AVSpeechUtterance *utt = [AVSpeechUtterance speechUtteranceWithString:text];
     utt.voice = viVoices.firstObject;
     utt.rate = AVSpeechUtteranceDefaultSpeechRate;
+
+    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+    @synchronized (self) {
+        self.ttsDoneSem = sem;
+        self.ttsActiveUtterance = utt;
+    }
     [self.synthesizer speakUtterance:utt];
+
+    double waitSec = (maxSec > 0.0) ? maxSec : 2.2;
+    long waitRc = dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(waitSec * (double)NSEC_PER_SEC)));
+    @synchronized (self) {
+        if (self.ttsDoneSem == sem) {
+            self.ttsDoneSem = nil;
+            self.ttsActiveUtterance = nil;
+        }
+    }
+    if (waitRc != 0 && self.synthesizer.isSpeaking) {
+        [self.synthesizer stopSpeakingAtBoundary:AVSpeechBoundaryImmediate];
+        CPVNAppendLog([NSString stringWithFormat:@"tts_timeout max_wait=%.2f", waitSec]);
+    }
 }
 
 /* ---- Intent execution (shared by daemon + CLI dry-run/exec) ---- */
@@ -1057,6 +1213,21 @@ typedef NS_ENUM(NSInteger, CPVNVoiceState) {
 - (void)stopCaptureLockedCancelTask:(BOOL)cancelTask {
     [self cancelTimersLocked];
 
+    if (self.audioPlayer) {
+        @try {
+            [self.audioPlayer stop];
+        } @catch (NSException *ex) { (void)ex; }
+        self.audioPlayer = nil;
+    }
+
+    if (cancelTask && self.synthesizer) {
+        @try {
+            if (self.synthesizer.isSpeaking) {
+                [self.synthesizer stopSpeakingAtBoundary:AVSpeechBoundaryImmediate];
+            }
+        } @catch (NSException *ex) { (void)ex; }
+    }
+
     if (self.audioEngine) {
         @try {
             if (self.audioEngine.isRunning) {
@@ -1069,6 +1240,9 @@ typedef NS_ENUM(NSInteger, CPVNVoiceState) {
             } @catch (NSException *ex) { (void)ex; }
             self.tapInstalled = NO;
         }
+        @try {
+            [self.audioEngine reset];
+        } @catch (NSException *ex) { (void)ex; }
     }
 
     if (self.recognitionRequest) {
@@ -1094,6 +1268,17 @@ typedef NS_ENUM(NSInteger, CPVNVoiceState) {
 }
 
 - (void)deactivateAudioSessionLocked {
+    if (self.audioPlayer) {
+        @try {
+            [self.audioPlayer stop];
+        } @catch (NSException *ex) { (void)ex; }
+        self.audioPlayer = nil;
+    }
+    if (self.synthesizer && self.synthesizer.isSpeaking) {
+        @try {
+            [self.synthesizer stopSpeakingAtBoundary:AVSpeechBoundaryImmediate];
+        } @catch (NSException *ex) { (void)ex; }
+    }
     AVAudioSession *session = [AVAudioSession sharedInstance];
     NSError *err = nil;
     [session setCategory:AVAudioSessionCategoryPlayback
@@ -1106,16 +1291,26 @@ typedef NS_ENUM(NSInteger, CPVNVoiceState) {
     [session setActive:NO
            withOptions:AVAudioSessionSetActiveOptionNotifyOthersOnDeactivation
                  error:&err];
+    if (err && err.code == 560030580 /* AVAudioSessionErrorCodeIsBusy */) {
+        usleep(150000);
+        err = nil;
+        BOOL retryOk = [session setActive:NO
+                              withOptions:AVAudioSessionSetActiveOptionNotifyOthersOnDeactivation
+                                    error:&err];
+        if (retryOk && !err) {
+            CPVNAppendLog(@"audio_deactivate_retry ok=1");
+        }
+    }
     if (err) {
         CPVNAppendLog([NSString stringWithFormat:@"audio_deactivate_err code=%ld", (long)err.code]);
     }
-    self.audioPlayer = nil;
 }
 
 - (void)teardownLockedCancelTask:(BOOL)cancelTask {
     [self stopCaptureLockedCancelTask:cancelTask];
     [self deactivateAudioSessionLocked];
     self.bestTranscript = nil;
+    self.listeningStartedMono = 0.0;
     self.sessionFinishing = NO;
     self.state = CPVNVoiceStateIdle;
 }
@@ -1129,6 +1324,7 @@ typedef NS_ENUM(NSInteger, CPVNVoiceState) {
     }
     self.sessionFinishing = YES;
     self.state = CPVNVoiceStateProcessing;
+    self.listeningStartedMono = 0.0;
     CPVNConfig cfg = [self loadConfig];
 
     NSString *finalText = transcript ? [transcript copy] : @"";
@@ -1138,11 +1334,23 @@ typedef NS_ENUM(NSInteger, CPVNVoiceState) {
     [self stopCaptureLockedCancelTask:cancelTask];
     self.bestTranscript = nil;
 
+    AVAudioSession *session = [AVAudioSession sharedInstance];
+    NSError *pbErr = nil;
+    if (![session setCategory:AVAudioSessionCategoryPlayback
+                  withOptions:AVAudioSessionCategoryOptionDuckOthers
+                        error:&pbErr]) {
+        CPVNAppendLog([NSString stringWithFormat:@"audio_playback_cat_err code=%ld", (long)(pbErr ? pbErr.code : -1)]);
+    }
+
     if (finalText.length == 0) {
         long latencyMs = (long)llround((CPVNMonotonicSeconds() - self.sessionStartMono) * 1000.0);
         CPVNAppendLog([NSString stringWithFormat:@"session_end status=%@ intent=NONE bytes=0 latency_ms=%ld", reason ?: @"no_speech", latencyMs]);
         [self playChimeFreq1:440.0 freq2:330.0 duration:0.20];
         usleep(220000);
+        if (self.audioPlayer) {
+            [self.audioPlayer stop];
+            self.audioPlayer = nil;
+        }
         [self deactivateAudioSessionLocked];
         self.sessionFinishing = NO;
         self.state = CPVNVoiceStateIdle;
@@ -1161,17 +1369,25 @@ typedef NS_ENUM(NSInteger, CPVNVoiceState) {
 
     if (ok) {
         [self playChimeFreq1:1046.0 freq2:1318.0 duration:0.16];
-        if ([intentName isEqualToString:@"NAVIGATE"]) {
-            [self speakVietnameseIfAvailable:@"Đang chỉ đường" config:&cfg];
-        } else if ([intentName isEqualToString:@"PLAY_YTMUSIC"] || [intentName isEqualToString:@"PLAY_YOUTUBE"]) {
-            [self speakVietnameseIfAvailable:@"Đang mở nhạc" config:&cfg];
-        } else if ([intentName isEqualToString:@"NAV_STOP"]) {
-            [self speakVietnameseIfAvailable:@"Đã dừng dẫn đường" config:&cfg];
+        usleep(180000);
+        if (self.audioPlayer) {
+            [self.audioPlayer stop];
+            self.audioPlayer = nil;
         }
-        usleep(200000);
+        if ([intentName isEqualToString:@"NAVIGATE"]) {
+            [self speakVietnameseAndWait:@"Đang chỉ đường" config:&cfg maxWaitSec:2.2];
+        } else if ([intentName isEqualToString:@"PLAY_YTMUSIC"] || [intentName isEqualToString:@"PLAY_YOUTUBE"]) {
+            [self speakVietnameseAndWait:@"Đang mở nhạc" config:&cfg maxWaitSec:2.2];
+        } else if ([intentName isEqualToString:@"NAV_STOP"]) {
+            [self speakVietnameseAndWait:@"Đã dừng dẫn đường" config:&cfg maxWaitSec:2.2];
+        }
     } else {
         [self playChimeFreq1:440.0 freq2:330.0 duration:0.20];
         usleep(220000);
+        if (self.audioPlayer) {
+            [self.audioPlayer stop];
+            self.audioPlayer = nil;
+        }
     }
 
     [self deactivateAudioSessionLocked];
@@ -1213,6 +1429,13 @@ typedef NS_ENUM(NSInteger, CPVNVoiceState) {
                         retriedOnce:(BOOL)retriedOnce {
     if (seq != self.sessionSeq || self.sessionFinishing || self.state == CPVNVoiceStateIdle) {
         return;
+    }
+
+    if (self.audioPlayer) {
+        @try {
+            [self.audioPlayer stop];
+        } @catch (NSException *ex) { (void)ex; }
+        self.audioPlayer = nil;
     }
 
     AVAudioEngine *engine = [[AVAudioEngine alloc] init];
@@ -1266,6 +1489,7 @@ typedef NS_ENUM(NSInteger, CPVNVoiceState) {
     self.audioEngine = engine;
     self.recognitionRequest = request;
     self.speechRecognizer = recognizer;
+    self.listeningStartedMono = CPVNMonotonicSeconds();
     self.state = CPVNVoiceStateListening;
     [self writeStateJSONWithStatus:@"listening" intent:@"NONE" transcriptBytes:0 latencyMs:0 detail:@""];
     CPVNAppendLog([NSString stringWithFormat:@"listening sr=%.0f ch=%u", inputFormat.sampleRate, (unsigned int)inputFormat.channelCount]);
@@ -1371,10 +1595,24 @@ typedef NS_ENUM(NSInteger, CPVNVoiceState) {
     recognizer.defaultTaskHint = SFSpeechRecognitionTaskHintSearch;
 
     AVAudioSession *session = [AVAudioSession sharedInstance];
+    /* Detect CarAudio/BluetoothHFP BEFORE setCategory so chimes/TTS route to CarPlay speakers when present */
+    AVAudioSessionPortDescription *carInput = nil;
+    AVAudioSessionPortDescription *hfpInput = nil;
+    for (AVAudioSessionPortDescription *p in session.availableInputs) {
+        if ([p.portType isEqualToString:AVAudioSessionPortCarAudio]) {
+            carInput = p;
+        } else if ([p.portType isEqualToString:AVAudioSessionPortBluetoothHFP]) {
+            hfpInput = p;
+        }
+    }
+    AVAudioSessionPortDescription *preferred = carInput ?: hfpInput;
+
     NSError *err = nil;
     AVAudioSessionCategoryOptions opts = AVAudioSessionCategoryOptionAllowBluetooth |
-                                         AVAudioSessionCategoryOptionDuckOthers |
-                                         AVAudioSessionCategoryOptionDefaultToSpeaker;
+                                         AVAudioSessionCategoryOptionDuckOthers;
+    if (!preferred) {
+        opts |= AVAudioSessionCategoryOptionDefaultToSpeaker;
+    }
     if (![session setCategory:AVAudioSessionCategoryPlayAndRecord
                          mode:AVAudioSessionModeDefault
                       options:opts
@@ -1392,9 +1630,9 @@ typedef NS_ENUM(NSInteger, CPVNVoiceState) {
         return;
     }
 
-    /* Prefer CarAudio input first, else BluetoothHFP */
-    AVAudioSessionPortDescription *carInput = nil;
-    AVAudioSessionPortDescription *hfpInput = nil;
+    /* Prefer CarAudio input first, else BluetoothHFP (re-scan after activation) */
+    carInput = nil;
+    hfpInput = nil;
     for (AVAudioSessionPortDescription *p in session.availableInputs) {
         if ([p.portType isEqualToString:AVAudioSessionPortCarAudio]) {
             carInput = p;
@@ -1402,7 +1640,7 @@ typedef NS_ENUM(NSInteger, CPVNVoiceState) {
             hfpInput = p;
         }
     }
-    AVAudioSessionPortDescription *preferred = carInput ?: hfpInput;
+    preferred = carInput ?: hfpInput;
     if (preferred) {
         err = nil;
         if ([session setPreferredInput:preferred error:&err]) {
@@ -1426,17 +1664,29 @@ typedef NS_ENUM(NSInteger, CPVNVoiceState) {
 }
 
 - (void)handleTrigger {
+    [self handleTriggerAtMono:CPVNMonotonicSeconds()];
+}
+
+- (void)handleTriggerAtMono:(double)arrivalMono {
     dispatch_async(self.workQueue, ^{
         CPVNConfig cfg = [self loadConfig];
         if (!cfg.enabled) {
             CPVNAppendLog(@"trigger_ignored disabled=1");
             return;
         }
-        double now = CPVNMonotonicSeconds();
-        BOOL withinDebounce = self.hasTriggered && (now - self.lastTriggerMono) < cfg.debounceSec && now >= self.lastTriggerMono;
-        if (self.state != CPVNVoiceStateIdle) {
-            if (withinDebounce) {
-                CPVNAppendLog(@"trigger_ignored debounced=1 active=1");
+        BOOL withinDebounce = self.hasTriggered && (arrivalMono - self.lastTriggerMono) < cfg.debounceSec && arrivalMono >= self.lastTriggerMono;
+        if (self.state == CPVNVoiceStateStarting || self.state == CPVNVoiceStateProcessing) {
+            CPVNAppendLog([NSString stringWithFormat:@"trigger_ignored reason=busy_state state=%@", [self stateLabel:self.state]]);
+            return;
+        }
+        if (self.state == CPVNVoiceStateListening) {
+            BOOL earlyListening = (self.listeningStartedMono <= 0.0) ||
+                                  (arrivalMono < self.listeningStartedMono) ||
+                                  ((arrivalMono - self.listeningStartedMono) < 1.2);
+            if (withinDebounce || earlyListening) {
+                CPVNAppendLog([NSString stringWithFormat:@"trigger_ignored reason=debounced_or_early within_debounce=%d since_listen=%.2f",
+                               withinDebounce ? 1 : 0,
+                               (self.listeningStartedMono > 0.0 && arrivalMono >= self.listeningStartedMono) ? (arrivalMono - self.listeningStartedMono) : -1.0]);
                 return;
             }
             CPVNAppendLog(@"trigger_cancel active=1");
@@ -1451,8 +1701,9 @@ typedef NS_ENUM(NSInteger, CPVNVoiceState) {
         }
 
         self.hasTriggered = YES;
-        self.lastTriggerMono = now;
-        self.sessionStartMono = now;
+        self.lastTriggerMono = arrivalMono;
+        self.sessionStartMono = arrivalMono;
+        self.listeningStartedMono = 0.0;
         self.sessionSeq += 1;
         self.sessionFinishing = NO;
         self.bestTranscript = nil;
