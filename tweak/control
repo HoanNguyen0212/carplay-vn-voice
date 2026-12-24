@@ -1,9 +1,9 @@
 Package: com.hoan.carplayvnvoice
-Name: CarPlay VN Voice Probe
-Version: 0.1.0
+Name: CarPlay VN Voice
+Version: 0.2.0
 Architecture: iphoneos-arm64
-Description: Step 1 passive read-only CarPlay steering-wheel SiriActivation probe (no Siri/CarPlay behavior changes).
-Maintainer: HoanNguyen0212
-Author: HoanNguyen0212
+Description: Vietnamese voice control for CarPlay steering-wheel button (Google Maps, YouTube Music, media controls) with isolated rootless mobile voice daemon.
+Maintainer: HoanNguyen0212 <264761597+HoanNguyen0212@users.noreply.github.com>
+Author: HoanNguyen0212 <264761597+HoanNguyen0212@users.noreply.github.com>
 Section: Tweaks
 Depends: mobilesubstrate (>= 0.9.5000) | ellekit, firmware (>= 15.0)

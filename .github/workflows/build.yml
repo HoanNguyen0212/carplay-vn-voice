@@ -14,53 +14,99 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Run C99 unit tests, shell checks, and privacy scan
+      - name: Run C99 unit tests, shell/plist checks, and privacy scan
         run: sh tests/check.sh
 
   build-rootless-deb:
     name: build-rootless-deb
-    runs-on: macos-15
+    runs-on: macos-15-intel
+    timeout-minutes: 10
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install Theos build dependencies
-        run: brew install ldid make dpkg
-
-      - name: Setup Theos
-        uses: Randomblock1/theos-action@v1
-        with:
-          theos-src: https://github.com/theos/theos.git
-
-      - name: Setup iOS SDKs
+      - name: Install prebuilt ldid (no Homebrew)
         run: |
           set -eu
-          mkdir -p "$THEOS/sdks"
-          cd "$THEOS/sdks"
-          git clone --depth=1 https://github.com/theos/sdks.git temp_sdks
-          cp -R temp_sdks/*.sdk .
-          rm -rf temp_sdks
-          ls -la "$THEOS/sdks"
+          mkdir -p "$RUNNER_TEMP/bin"
+          curl -fsSL -o "$RUNNER_TEMP/bin/ldid" \
+            https://github.com/ProcursusTeam/ldid/releases/download/v2.1.5-procursus8/ldid_macosx_x86_64
+          chmod 0755 "$RUNNER_TEMP/bin/ldid"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+          ls -la "$RUNNER_TEMP/bin/ldid"
 
-      - name: Build rootless tweak .deb
+      - name: Setup Theos & iOS SDKs
         run: |
           set -eu
-          FINALPACKAGE=1 THEOS_PACKAGE_SCHEME=rootless THEOS_PACKAGE_COMPRESSION_TYPE=gzip make -C tweak package
+          THEOS_DIR="$RUNNER_TEMP/theos"
+          git clone --depth=1 --recurse-submodules --shallow-submodules https://github.com/theos/theos.git "$THEOS_DIR"
+          mkdir -p "$THEOS_DIR/sdks"
+          git clone --depth=1 https://github.com/theos/sdks.git "$RUNNER_TEMP/temp_sdks"
+          cp -R "$RUNNER_TEMP/temp_sdks"/*.sdk "$THEOS_DIR/sdks/"
+          rm -rf "$RUNNER_TEMP/temp_sdks"
+          echo "THEOS=$THEOS_DIR" >> "$GITHUB_ENV"
+          echo "$THEOS_DIR/bin" >> "$GITHUB_PATH"
+          ls -la "$THEOS_DIR/sdks"
 
-      - name: Verify .deb, Mach-O, and generate SHA256SUMS
+      - name: Lint plists
         run: |
           set -eu
-          DEB_PATH=$(ls -1 tweak/packages/*iphoneos-arm64.deb | head -n 1)
+          plutil -lint tweak/CarPlayVNVoiceProbe.plist
+          plutil -lint daemon/Info.plist
+          plutil -lint daemon/entitlements.plist
+          plutil -lint layout/Library/LaunchDaemons/com.hoan.carplayvnvoice.plist
+
+      - name: Build unified rootless .deb (via Theos dm.pl)
+        run: |
+          set -eu
+          FINALPACKAGE=1 THEOS_PACKAGE_SCHEME=rootless THEOS_PACKAGE_COMPRESSION_TYPE=gzip THEOS_PLATFORM_DEB_COMPRESSION_TYPE=gzip _THEOS_PLATFORM_DPKG_DEB="$THEOS/bin/dm.pl" make package
+
+      - name: Verify Mach-O, Info.plist section, entitlements, plists, and generate SHA256SUMS
+        run: |
+          set -eu
+          DEB_PATH=$(ls -1 packages/*iphoneos-arm64.deb | head -n 1)
           echo "Built: $DEB_PATH"
-          dpkg-deb -I "$DEB_PATH"
-          dpkg-deb -c "$DEB_PATH"
-          TMP_EXT=$(mktemp -d)
-          trap 'rm -rf "$TMP_EXT"' EXIT
-          dpkg-deb -x "$DEB_PATH" "$TMP_EXT"
-          DYLIB=$(find "$TMP_EXT" -name 'CarPlayVNVoiceProbe.dylib' | head -n 1)
-          test -n "$DYLIB"
+          ls -la "$DEB_PATH"
+
+          DYLIB=".theos/_/var/jb/Library/MobileSubstrate/DynamicLibraries/CarPlayVNVoiceProbe.dylib"
+          FILTER=".theos/_/var/jb/Library/MobileSubstrate/DynamicLibraries/CarPlayVNVoiceProbe.plist"
+          BIN=".theos/_/var/jb/usr/libexec/carplay-vn-voiced"
+          LINK=".theos/_/var/jb/usr/bin/carplay-vn-voice-ctl"
+          PLIST=".theos/_/var/jb/Library/LaunchDaemons/com.hoan.carplayvnvoice.plist"
+
+          test -f "$DYLIB"
+          test -f "$FILTER"
+          test -f "$BIN"
+          test -L "$LINK"
+          test -f "$PLIST"
+
+          plutil -lint "$FILTER"
+          plutil -lint "$PLIST"
+
+          echo "=== file (dylib) ==="
           file "$DYLIB"
+          echo "=== file (daemon) ==="
+          file "$BIN"
+          echo "=== readlink ==="
+          readlink "$LINK"
+          echo "=== otool -L (dylib) ==="
           otool -L "$DYLIB"
+          echo "=== otool -L (daemon) ==="
+          otool -L "$BIN"
+          echo "=== otool -s __TEXT __info_plist (daemon) ==="
+          otool -s __TEXT __info_plist "$BIN" | head -n 20
+          otool -s __TEXT __info_plist "$BIN" | grep -q "__info_plist"
+          echo "=== ldid -e (daemon) ==="
+          ENTS=$(ldid -e "$BIN")
+          echo "$ENTS"
+          echo "$ENTS" | grep -q "platform-application"
+          echo "$ENTS" | grep -q "kTCCServiceMicrophone"
+          echo "$ENTS" | grep -q "kTCCServiceSpeechRecognition"
+          echo "$ENTS" | grep -q "com.apple.springboard.opensensitiveurl"
+          echo "$ENTS" | grep -q "com.apple.mediaremote.send-commands"
+          echo "$ENTS" | grep -q "com.apple.private.audio.allow-recording"
+          echo "Verified embedded entitlements and Info.plist section!"
+
           mkdir -p dist
           cp "$DEB_PATH" dist/
           (cd dist && shasum -a 256 ./*.deb > SHA256SUMS)
@@ -71,3 +117,47 @@ jobs:
         with:
           name: carplay-vn-voice-rootless-deb
           path: dist/*
+
+  verify-deb:
+    name: verify-deb
+    needs: build-rootless-deb
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download rootless .deb artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: carplay-vn-voice-rootless-deb
+          path: dist
+
+      - name: Verify checksum and .deb archive with dpkg-deb
+        run: |
+          set -eu
+          (cd dist && sha256sum -c SHA256SUMS)
+          DEB_PATH=$(ls -1 dist/*iphoneos-arm64.deb | head -n 1)
+          echo "=== dpkg-deb -I ==="
+          dpkg-deb -I "$DEB_PATH"
+          echo "=== dpkg-deb -c ==="
+          dpkg-deb -c "$DEB_PATH"
+
+          TMP_EXT=$(mktemp -d)
+          TMP_CTRL=$(mktemp -d)
+          trap 'rm -rf "$TMP_EXT" "$TMP_CTRL"' EXIT
+
+          dpkg-deb -x "$DEB_PATH" "$TMP_EXT"
+          dpkg-deb -e "$DEB_PATH" "$TMP_CTRL"
+
+          echo "=== Control archive ==="
+          ls -la "$TMP_CTRL"
+          for s in postinst prerm postrm; do
+            test -x "$TMP_CTRL/$s"
+            echo "Verified executable: DEBIAN/$s"
+          done
+
+          test -f "$TMP_EXT/var/jb/Library/MobileSubstrate/DynamicLibraries/CarPlayVNVoiceProbe.dylib"
+          test -f "$TMP_EXT/var/jb/Library/MobileSubstrate/DynamicLibraries/CarPlayVNVoiceProbe.plist"
+          test -f "$TMP_EXT/var/jb/usr/libexec/carplay-vn-voiced"
+          test -L "$TMP_EXT/var/jb/usr/bin/carplay-vn-voice-ctl"
+          test "$(readlink "$TMP_EXT/var/jb/usr/bin/carplay-vn-voice-ctl")" = "../libexec/carplay-vn-voiced"
+          test -f "$TMP_EXT/var/jb/Library/LaunchDaemons/com.hoan.carplayvnvoice.plist"
+          test ! -e "$TMP_EXT/var/jb/var/jb"
+          echo "Verified unified rootless layout paths, symlink, and no double /var/jb prefix!"

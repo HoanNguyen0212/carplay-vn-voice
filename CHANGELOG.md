@@ -2,6 +2,27 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.2.0] - 2026-12-24
+
+### Added
+- Active CX-5 CarPlay steering-wheel interception in `tweak/CarPlayVNVoiceProbe.m` (keeping the exact `CarPlayVNVoiceProbe.dylib` name and `com.apple.springboard` + `com.apple.CarPlayApp` filter plist for clean in-place upgrade over `v0.1.0`):
+  - Strictly gated on `enabled && carPlayConnected && buttonIdentifier == 5` (Home button Siri and non-CarPlay usage remain untouched).
+  - `SiriLongPressButtonSource` hooks in CarPlay (`-didRecognizeButtonSinglePressUp`, `-didRecognizeLongPress`) post debounced Darwin notification `com.hoan.carplayvnvoice.trigger` and suppress Siri; `-speechInteractionActivityWithTimestamp:` and `-prepareForActivationWithTimestamp:` remain passive pass-through.
+  - `SiriActivationService` ABI-checked hooks in SpringBoard (`-activationRequestFromButtonIdentifier:context:`, `-handleActivationRequest:`) suppress button `5` when CarPlay is connected and passive-log button down/up events.
+  - Hot-reloadable preferences at `/var/jb/var/mobile/Library/Preferences/com.hoan.carplayvnvoice.plist` (stat mtime/size cached).
+  - Privacy-safe SpringBoard URL dispatch bridge (`com.hoan.carplayvnvoice.openurl`), strictly allowlisting `comgooglemaps://`, `youtubemusic://`, and `youtube://` and logging scheme + ok/fail only.
+- Rootless `mobile` voice daemon & CLI (`daemon/`):
+  - Installed at `/var/jb/usr/libexec/carplay-vn-voiced` with symlink `/var/jb/usr/bin/carplay-vn-voice-ctl -> ../libexec/carplay-vn-voiced`.
+  - Runs as `UserName = mobile` with `ProcessType = Interactive` via `/var/jb/Library/LaunchDaemons/com.hoan.carplayvnvoice.plist` (avoiding 6 MB background jetsam cap).
+  - Embeds `daemon/Info.plist` (`__TEXT,__info_plist`) and signs with `daemon/entitlements.plist` (TCC microphone & speech recognition, sensitive URL launch, MediaRemote, audio recording).
+  - `AVAudioEngine` + `SFSpeechRecognizer` (`vi-VN`, server-assisted over 4G on A9) capture pipeline preferring `AVAudioSessionPortCarAudio` then `AVAudioSessionPortBluetoothHFP`, synthesized PCM WAV chimes (listen/confirm/error), optional Vietnamese TTS confirmation only if a `vi` voice is installed, safety timers, and mandatory teardown restoring `AVAudioSessionCategoryPlayback` (`MixWithOthers` + `NotifyOthersOnDeactivation`).
+  - InnerTube `WEB_REMIX` search with `songs_only=1 -> 0` fallback for YouTube Music/YouTube, `comgooglemaps://` dispatch, and dynamic `MRMediaRemoteSendCommand` media controls.
+  - Privacy-safe runtime state JSON (`/var/jb/tmp/carplay-vn-voice-state.json`) and 256 KB rotating log (`/var/jb/tmp/carplay-vn-voice-daemon.log`).
+  - CLI subcommands: `version`, `probe`, `status`, `dry-run`, `exec`, `trigger`, `cancel`.
+- Unified rootless packaging (`Makefile`, `control`, `layout/DEBIAN/{postinst,prerm,postrm}`, `layout/Library/LaunchDaemons/com.hoan.carplayvnvoice.plist`) with bounded `launchctl` scripts and zero `sbreload` calls.
+- Expanded C99 natural Vietnamese driving/media phrases and unit tests (`core/vn_voice_core.c`, `tests/test_vn_voice_core.c`).
+- Upgraded `tests/check.sh` (5 checks: C99 unit tests, shell syntax/executable bits, plist validation, `VERSION` consistency, PII/secret scan) and fast 3-job `.github/workflows/build.yml` on `macos-15-intel` with prebuilt `ldid` and Theos `dm.pl`.
+
 ## [0.1.0] - 2026-12-22
 
 ### Added

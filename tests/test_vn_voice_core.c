@@ -69,6 +69,18 @@ static void test_navigation_intents(void) {
     check_parse("tìm đường đến Sân bay Tân Sơn Nhất", CPVN_INTENT_NAVIGATE, "Sân bay Tân Sơn Nhất", "nav accented tim duong den");
     check_parse("dua toi den Ho Hoan Kiem", CPVN_INTENT_NAVIGATE, "Ho Hoan Kiem", "nav dua toi den");
     check_parse("  Đưa   tôi  đến   Sân bay Tân Sơn Nhất!!!  ", CPVN_INTENT_NAVIGATE, "Sân bay Tân Sơn Nhất", "nav multi-space & trim");
+    /* v0.2.0 natural driving phrases */
+    check_parse("dan toi toi Ho Hoan Kiem", CPVN_INTENT_NAVIGATE, "Ho Hoan Kiem", "nav dan toi toi");
+    check_parse("dẫn tôi tới Hồ Hoàn Kiếm", CPVN_INTENT_NAVIGATE, "Hồ Hoàn Kiếm", "nav accented dan toi toi");
+    check_parse("dan toi den San bay Noi Bai", CPVN_INTENT_NAVIGATE, "San bay Noi Bai", "nav dan toi den");
+    check_parse("Dẫn tôi đến Sân bay Nội Bài!", CPVN_INTENT_NAVIGATE, "Sân bay Nội Bài", "nav accented dan toi den");
+    check_parse("chi toi toi Benh vien Viet Duc", CPVN_INTENT_NAVIGATE, "Benh vien Viet Duc", "nav chi toi toi");
+    check_parse("chỉ tôi tới Bệnh viện Việt Đức", CPVN_INTENT_NAVIGATE, "Bệnh viện Việt Đức", "nav accented chi toi toi");
+    check_parse("chi toi den Ho Tay", CPVN_INTENT_NAVIGATE, "Ho Tay", "nav chi toi den");
+    check_parse("CHỈ TÔI ĐẾN Hồ Tây?", CPVN_INTENT_NAVIGATE, "Hồ Tây", "nav uppercase accented chi toi den");
+    check_parse("di ve nha", CPVN_INTENT_NAVIGATE, "nha", "nav di ve");
+    check_parse("đi về nhà.", CPVN_INTENT_NAVIGATE, "nhà", "nav accented di ve");
+    check_parse("Đi về Quận 1…", CPVN_INTENT_NAVIGATE, "Quận 1", "nav accented di ve ellipsis");
 }
 
 static void test_nav_stop_intents(void) {
@@ -78,6 +90,13 @@ static void test_nav_stop_intents(void) {
     check_parse("HỦY CHỈ ĐƯỜNG.", CPVN_INTENT_NAV_STOP, "", "nav stop uppercase huy");
     check_parse("dung chi duong", CPVN_INTENT_NAV_STOP, "", "nav stop unaccented dung");
     check_parse("  dừng chỉ đường?  ", CPVN_INTENT_NAV_STOP, "", "nav stop accented dung");
+    /* v0.2.0 nav stop phrases */
+    check_parse("dung dan duong", CPVN_INTENT_NAV_STOP, "", "nav stop unaccented dung dan duong");
+    check_parse("Dừng dẫn đường!", CPVN_INTENT_NAV_STOP, "", "nav stop accented dung dan duong");
+    check_parse("huy dan duong", CPVN_INTENT_NAV_STOP, "", "nav stop unaccented huy dan duong");
+    check_parse("HỦY DẪN ĐƯỜNG.", CPVN_INTENT_NAV_STOP, "", "nav stop uppercase huy dan duong");
+    check_parse("tat chi duong", CPVN_INTENT_NAV_STOP, "", "nav stop unaccented tat chi duong");
+    check_parse("tắt chỉ đường", CPVN_INTENT_NAV_STOP, "", "nav stop accented tat chi duong");
 }
 
 static void test_youtube_and_music_intents(void) {
@@ -107,6 +126,13 @@ static void test_youtube_and_music_intents(void) {
     check_parse("phát nhạc nhẹ", CPVN_INTENT_PLAY_YTMUSIC, "nhẹ", "ytm accented phat nhac");
     check_parse("nghe nhac jazz", CPVN_INTENT_PLAY_YTMUSIC, "jazz", "ytm nghe nhac");
     check_parse("nghe nhạc trịnh", CPVN_INTENT_PLAY_YTMUSIC, "trịnh", "ytm accented nghe nhac");
+    /* v0.2.0 natural music phrases */
+    check_parse("bat bai Lac troi", CPVN_INTENT_PLAY_YTMUSIC, "Lac troi", "ytm bat bai");
+    check_parse("Bật bài Lạc trôi!", CPVN_INTENT_PLAY_YTMUSIC, "Lạc trôi", "ytm accented bat bai");
+    check_parse("bat nhac lofi chill", CPVN_INTENT_PLAY_YTMUSIC, "lofi chill", "ytm bat nhac with query");
+    check_parse("BẬT NHẠC Nơi này có anh", CPVN_INTENT_PLAY_YTMUSIC, "Nơi này có anh", "ytm accented bat nhac with query");
+    check_parse("  bật   nhạc   bolero...  ", CPVN_INTENT_PLAY_YTMUSIC, "bolero", "ytm bat nhac multi-space & punct");
+    check_parse("“bật bài Em của ngày hôm qua”", CPVN_INTENT_PLAY_YTMUSIC, "Em của ngày hôm qua", "ytm bat bai curly quotes");
 }
 
 static void test_media_control_intents(void) {
@@ -115,6 +141,10 @@ static void test_media_control_intents(void) {
     check_parse("DỪNG NHẠC", CPVN_INTENT_MEDIA_PAUSE, "", "pause accented dung nhac");
     check_parse("tam dung", CPVN_INTENT_MEDIA_PAUSE, "", "pause tam dung");
     check_parse("tạm dừng.", CPVN_INTENT_MEDIA_PAUSE, "", "pause accented tam dung");
+    check_parse("tam dung nhac", CPVN_INTENT_MEDIA_PAUSE, "", "pause tam dung nhac");
+    check_parse("Tạm dừng nhạc!", CPVN_INTENT_MEDIA_PAUSE, "", "pause accented tam dung nhac");
+    check_parse("dung phat nhac", CPVN_INTENT_MEDIA_PAUSE, "", "pause dung phat nhac");
+    check_parse("DỪNG PHÁT NHẠC.", CPVN_INTENT_MEDIA_PAUSE, "", "pause uppercase accented dung phat nhac");
     check_parse("tat nhac", CPVN_INTENT_MEDIA_PAUSE, "", "pause tat nhac");
     check_parse("tắt nhạc!", CPVN_INTENT_MEDIA_PAUSE, "", "pause accented tat nhac");
 
@@ -123,8 +153,11 @@ static void test_media_control_intents(void) {
     check_parse("Phát tiếp", CPVN_INTENT_MEDIA_PLAY, "", "play accented phat tiep");
     check_parse("tiep tuc", CPVN_INTENT_MEDIA_PLAY, "", "play tiep tuc");
     check_parse("tiếp tục!", CPVN_INTENT_MEDIA_PLAY, "", "play accented tiep tuc");
+    check_parse("tiep tuc phat", CPVN_INTENT_MEDIA_PLAY, "", "play tiep tuc phat");
+    check_parse("Tiếp tục phát!", CPVN_INTENT_MEDIA_PLAY, "", "play accented tiep tuc phat");
     check_parse("bat nhac", CPVN_INTENT_MEDIA_PLAY, "", "play bat nhac");
     check_parse("BẬT NHẠC", CPVN_INTENT_MEDIA_PLAY, "", "play accented bat nhac");
+    check_parse("  bật nhạc   ... ", CPVN_INTENT_MEDIA_PLAY, "", "play bat nhac trimmed bare");
 
     /* Next */
     check_parse("qua bai", CPVN_INTENT_MEDIA_NEXT, "", "next qua bai");
@@ -135,12 +168,16 @@ static void test_media_control_intents(void) {
     check_parse("Bài tiếp theo!", CPVN_INTENT_MEDIA_NEXT, "", "next accented bai tiep theo");
     check_parse("chuyen bai", CPVN_INTENT_MEDIA_NEXT, "", "next chuyen bai");
     check_parse("chuyển bài", CPVN_INTENT_MEDIA_NEXT, "", "next accented chuyen bai");
+    check_parse("chuyen sang bai tiep theo", CPVN_INTENT_MEDIA_NEXT, "", "next chuyen sang bai tiep theo");
+    check_parse("Chuyển sang bài tiếp theo!", CPVN_INTENT_MEDIA_NEXT, "", "next accented chuyen sang bai tiep theo");
 
     /* Prev */
     check_parse("bai truoc", CPVN_INTENT_MEDIA_PREV, "", "prev bai truoc");
     check_parse("bài trước", CPVN_INTENT_MEDIA_PREV, "", "prev accented bai truoc");
     check_parse("quay lai bai truoc", CPVN_INTENT_MEDIA_PREV, "", "prev quay lai bai truoc");
     check_parse("Quay lại bài trước!", CPVN_INTENT_MEDIA_PREV, "", "prev accented quay lai bai truoc");
+    check_parse("lui bai", CPVN_INTENT_MEDIA_PREV, "", "prev lui bai");
+    check_parse("LÙI BÀI!", CPVN_INTENT_MEDIA_PREV, "", "prev uppercase accented lui bai");
 }
 
 static void test_edge_cases_and_bounds(void) {
@@ -160,6 +197,14 @@ static void test_edge_cases_and_bounds(void) {
     check_parse("mở bài   ", CPVN_INTENT_UNKNOWN, "", "music prefix without query");
     check_parse("mở youtube music", CPVN_INTENT_UNKNOWN, "", "ytm prefix without query");
     check_parse("mở youtube", CPVN_INTENT_UNKNOWN, "", "yt prefix without query");
+    check_parse("bat bai   ", CPVN_INTENT_UNKNOWN, "", "bat bai prefix without query");
+    check_parse("di ve", CPVN_INTENT_UNKNOWN, "", "di ve prefix without query");
+    check_parse("dan toi toi", CPVN_INTENT_UNKNOWN, "", "dan toi toi prefix without query");
+    check_parse("chi toi den   ", CPVN_INTENT_UNKNOWN, "", "chi toi den prefix without query");
+    check_parse("bat nhac", CPVN_INTENT_MEDIA_PLAY, "", "bare bat nhac stays MEDIA_PLAY");
+    check_parse("bat nhac a", CPVN_INTENT_PLAY_YTMUSIC, "a", "bat nhac single-char query matches PLAY_YTMUSIC");
+    check_parse("bat nhacnhac", CPVN_INTENT_UNKNOWN, "", "bat nhac boundary check");
+    check_parse("di venha", CPVN_INTENT_UNKNOWN, "", "di ve boundary check");
     check_parse("hom nay thoi tiet the nao", CPVN_INTENT_UNKNOWN, "", "unrelated phrase");
     check_parse("“mở bài Nơi này có anh Sơn Tùng”", CPVN_INTENT_PLAY_YTMUSIC, "Nơi này có anh Sơn Tùng", "curly quotes trimmed");
 

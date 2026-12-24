@@ -2,88 +2,83 @@
 
 ## Design Goals
 
-1. **Zero external servers / LLMs:** All speech recognition (`SFSpeechRecognizer` `vi-VN`), intent parsing (pure C99), and TTS confirmation (`AVSpeechSynthesizer` `vi-VN`) run on-device on iOS 15.8.
-2. **Strict isolation:** No code or hook interaction with GMapHUD V2.1.6, Google Maps, VietMap Live, `CarPlayTemplateUIHost`, or Mazda CMU v3.7.6-H2.3.2.
-3. **Safe two-phase rollout:** Measure actual iOS 15.8.8 runtime selectors and audio/TCC behavior passively before intercepting any steering-wheel event.
+1. **No external servers / LLMs:** Vietnamese speech recognition (`SFSpeechRecognizer` `vi-VN`, server-assisted on A9 when `supportsOnDeviceRecognition == 0`), pure-C99 intent parsing, synthesized PCM audio chimes, and optional Vietnamese TTS confirmation run directly via iOS system frameworks and public YouTube Music InnerTube search.
+2. **Strict isolation:** No code or hook interaction with GMapHUD, Google Maps, VietMap Live, `CarPlayTemplateUIHost`, or Mazda CMU.
+3. **Privacy-safe runtime logging:** Never log raw transcripts, destinations, song names, or URL queries. Logs record only intent name, byte length, status, latency, and allowlisted URL scheme + ok/fail.
 
 ---
 
-## Phase 1: `v0.1.0` Passive Steering-Wheel Probe & Voice Core
+## Verified iOS 15.8.8 + Mazda CX-5 Runtime Facts
 
-### Why SpringBoard Cannot Directly Run `SFSpeechRecognizer`
+From the `v0.1.0` passive probe on iOS 15.8.8 (iPhone SE 1st gen / A9) connected to Mazda CX-5 CarPlay:
 
-On iOS 15, Apple enforces TCC (Transparency, Consent, and Control) checks for both microphone capture (`kTCCServiceMicrophone`) and speech recognition (`kTCCServiceSpeechRecognition`) against the host process's bundle `Info.plist`:
-
-- `NSMicrophoneUsageDescription`
-- `NSSpeechRecognitionUsageDescription`
-
-`SpringBoard` is a system daemon that does not carry these usage descriptions and does not present normal user-facing app permission prompts. Invoking `AVAudioEngine` recording or `SFSpeechRecognizer` recognition tasks directly inside `SpringBoard` fails TCC enforcement or risks terminating the system shell (`SIGABRT`). Therefore, `SpringBoard` must only act as a lightweight trigger/relay, while audio capture and speech recognition belong in a dedicated helper app bundle.
-
-### Passive `SiriActivation.framework` Probe (`tweak/`)
-
-- **Filter scope:** `com.apple.springboard` and `com.apple.CarPlayApp` only.
-- **Zero private link-time dependencies:** `CarPlayVNVoiceProbe.m` links only against `Foundation`, `UIKit`, and `substrate`. Private frameworks (`SiriActivation.framework`, `CarPlay.framework`) and optional system frameworks (`Speech.framework`, `AVFoundation.framework`) are loaded dynamically at runtime via `dlopen` / `NSClassFromString` / `dlsym` after a 1-second background delay so SpringBoard boot is unaffected.
-- **Runtime introspection (SpringBoard, once):** Enumerates instance selectors matching `activation`, `button`, `carplay`, or `siri` along with their ObjC type encodings on:
-  - `SiriActivationService`
-  - `SASActivationRequest`
-  - `SiriLongPressButtonSource`
-  - `SASSystemState`
-  - `SBAssistantController`
-- **Defensive, ABI-checked passive hooks:** Before calling `MSHookMessageEx`, the probe verifies the target class and instance method exist and validates the method's return/argument ObjC type encoding so a signature mismatch on iOS 15.8.8 never corrupts registers or crashes SpringBoard. Every installed hook wraps logging in `@try/@catch` and unconditionally invokes the original implementation:
-  - `SiriActivationService`: `handleActivationRequest:completion:`, `_handleActivationRequest:completion:`, `prewarmForRequest:completion:`, `buttonDownFromSource:identifier:timestamp:context:`, `buttonUpFromSource:identifier:timestamp:context:`, `buttonLongPressFromSource:identifier:timestamp:context:`
-  - `SiriLongPressButtonSource`: `didRecognizeLongPress`, `didRecognizeButtonSinglePressUp`, `prepareForActivationWithTimestamp:`, `speechInteractionActivityWithTimestamp:`
-  - `SBAssistantController`: `handleSiriButtonDownEventFromSource:activationEvent:`, `handleSiriButtonUpEventFromSource:`, `activateIgnoringTouches:`
-- **Privacy-preserving logging:** Writes structured lines to `/var/jb/tmp/carplay-vn-voice-probe.log` (fallback `/tmp/carplay-vn-voice-probe.log`), capped at 128 KB (truncate-on-overflow). Logs only:
-  - ISO-like UTC timestamp, process name, class/selector hit
-  - Numeric `requestSource` (+ optional `SASRequestSourceGetName` via `dlsym`), `buttonIdentifier`, `activationEvent`, `activationType`
-  - Boolean `carPlayConnected` (via `SASSystemState` / `CARSessionStatus` with `respondsToSelector:`)
-  - One-shot `SFSpeechRecognizer` (`vi-VN`) availability / `supportsOnDeviceRecognition`, `AVSpeechSynthesisVoice` (`vi-VN`) identifiers & qualities, and `canOpenURL:` results for `comgooglemaps://`, `youtubemusic://`, `youtube://`
-  - **Never** logs audio, transcripts, coordinates, street names, or raw context objects.
-
-### Pure-C99 Vietnamese Voice Core (`core/`)
-
-Portable C99 module with zero dependencies (`-Wall -Wextra -Werror -pedantic`):
-
-- UTF-8 case folding for ASCII and Vietnamese Latin-1 / Extended-A / Extended-B / Extended Additional (`U+1EA0..U+1EF9`) codepoints (byte-length preserving).
-- Trimming of ASCII and common UTF-8 whitespace/punctuation.
-- Precedence-ordered matching (e.g., `mo youtube music` checked before `mo youtube`, stop/control phrases checked as exact commands).
-- Strict RFC-3986 percent-encoding for UTF-8 strings.
-- Google Maps deep-link builder: `comgooglemaps://?daddr=<encoded>&directionsmode=driving`.
-- YouTube Music InnerTube `WEB_REMIX` payload builder (`hl=vi`, `gl=VN`, optional songs-only filter `EgWKAQIIAWoKEAMQBBAJEAoQBQ%3D%3D`) with safe JSON escaping.
-- Strict 11-character `[A-Za-z0-9_-]` `videoId` extractor and `youtubemusic://watch?v=<id>` / `youtube://watch?v=<id>` URL builders.
+- CarPlay steering-wheel voice button (`com.apple.CarPlayApp`, `buttonIdentifier == 5`):
+  - `SiriLongPressButtonSource -speechInteractionActivityWithTimestamp:` (`@24@0:8d16`)
+  - `SiriLongPressButtonSource -didRecognizeButtonSinglePressUp` (`v16@0:8`)
+  - Also hooked: `-didRecognizeLongPress` (`v16@0:8`), `-prepareForActivationWithTimestamp:` (`@24@0:8d16`)
+- SpringBoard (`com.apple.springboard`):
+  - `SiriActivationService -activationRequestFromButtonIdentifier:context:` (`v32@0:8q16@24`)
+  - `SiriActivationService -handleActivationRequest:` (`B24@0:8@16`)
+  - `SiriActivationService -buttonDownFromButtonIdentifier:timestamp:context:` (`v40@0:8q16d24@32`)
+  - `SiriActivationService -buttonUpFromButtonIdentifier:deviceIdentifier:timestamp:context:` (`v48@0:8q16@24d32@40`)
+- Installed URL schemes: `comgooglemaps://` (yes), `youtubemusic://` (yes), `youtube://` (no).
+- Speech & TTS: `Assistant Enabled=1`, `Dictation Enabled=1`, `SFSpeechRecognizer(vi-VN)` supported with `supportsOnDeviceRecognition=0` (requires 4G server-assisted recognition), `AVSpeechSynthesisVoice(vi)` count `0` (synthesized PCM WAV chimes are mandatory).
 
 ---
 
-## Phase 2: `v0.2.0` Active Voice Pipeline (Planned)
+## `v0.2.0` Unified Architecture
 
 ```text
-CarPlay Steering-Wheel Button (verified selector from v0.1.0 probe)
+Mazda CX-5 Steering-Wheel Voice Button (buttonIdentifier == 5)
         |
         v
-SpringBoard Tweak (active intercept when CarPlay connected)
-        |  (IPC via Darwin notify / Mach / cpvnvoice:// URL)
+CarPlayVNVoiceProbe.dylib (com.apple.CarPlayApp & com.apple.springboard only)
+        |-- Gated strictly on: enabled && carPlayConnected && buttonIdentifier == 5
+        |-- Suppresses Siri & posts debounced Darwin notify: com.hoan.carplayvnvoice.trigger
+        |-- Keeps assertion-returning methods passive (-prepareForActivation..., -speechInteractionActivity...)
+        '-- Exposes com.hoan.carplayvnvoice.openurl bridge in SpringBoard
+             (strict allowlist: comgooglemaps://, youtubemusic://, youtube://)
+        |
         v
-Helper App (/var/jb/Applications/CarPlayVNVoiceHelper.app)
-        |-- 1. AVAudioSession .playAndRecord (CarAudio / allowBluetoothHFP)
-        |-- 2. SFSpeechRecognizer (vi-VN) live audio buffer capture
-        |-- 3. Immediately restore AVAudioSession .playback on finish/timeout
-        |-- 4. cpvn_parse_command() (core/vn_voice_core.c)
-        |-- 5. AVSpeechSynthesizer confirmation (Linh, vi-VN)
-        '-- 6. Dispatch:
-               - Navigate -> comgooglemaps://?daddr=<enc>&directionsmode=driving
-                            (triggers Google Maps CPNavigationSession -> GMapHUD HUD)
-               - Nav Stop -> URL / UI automation hook in Phase 2
-               - Music    -> POST https://music.youtube.com/youtubei/v1/search
-                            -> cpvn_extract_first_video_id()
-                            -> youtubemusic://watch?v=<id>
-               - YouTube  -> InnerTube search -> youtube://watch?v=<id>
-               - Media    -> MRMediaRemoteSendCommand (pause/play/next/prev)
+carplay-vn-voiced (/var/jb/usr/libexec/carplay-vn-voiced, UserName=mobile, ProcessType=Interactive)
+        |-- 1. Pick vi* locale, verify speech auth & availability
+        |-- 2. AVAudioSession PlayAndRecord (AllowBluetooth | DuckOthers | DefaultToSpeaker)
+        |      Prefer AVAudioSessionPortCarAudio, fallback AVAudioSessionPortBluetoothHFP
+        |-- 3. Play synthesized 16-bit PCM WAV listen chime (880 -> 1175 Hz, ~140 ms)
+        |-- 4. AVAudioEngine tap -> SFSpeechAudioBufferRecognitionRequest (requiresOnDeviceRecognition=NO)
+        |      Safety timers: no_speech=4.5s, silence=1.4s, hard_max=8.0s
+        |-- 5. Mandatory teardown on EVERY exit path:
+        |      cancel timers -> stop engine -> removeTap -> endAudio -> finish/cancel task
+        |      -> setCategory(Playback, MixWithOthers) -> setActive(NO, NotifyOthersOnDeactivation)
+        |-- 6. cpvn_parse_command() (core/vn_voice_core.c)
+        |-- 7. Confirm/error chime (+ optional vi AVSpeechSynthesizer only if installed)
+        '-- 8. Dispatch:
+               - NAVIGATE     -> comgooglemaps://?daddr=<enc>&directionsmode=driving
+               - NAV_STOP     -> confirm chime + ack status
+               - PLAY_YTMUSIC -> InnerTube WEB_REMIX (songs_only=1 -> 0 fallback) -> youtubemusic://watch?v=<id>
+               - PLAY_YOUTUBE -> InnerTube WEB_REMIX (songs_only=0) -> youtube:// (fallback youtubemusic://)
+               - MEDIA_*      -> dlopen MediaRemote MRMediaRemoteSendCommand (0/1/4/5)
 ```
+
+### Why a `mobile` Interactive LaunchDaemon Instead of SpringBoard
+
+SpringBoard lacks `NSMicrophoneUsageDescription` and `NSSpeechRecognitionUsageDescription` and should not run audio capture directly. Running `carplay-vn-voiced` as `UserName = mobile` with embedded `__TEXT,__info_plist`, TCC entitlements, and `ProcessType = Interactive` (never `Background`, avoiding the 6 MB jetsam limit) isolates all audio, speech, and network I/O outside SpringBoard and CarPlayApp.
 
 ### Audio Session Safety Invariant
 
-Restoring `AVAudioSession` from `.playAndRecord` back to `.playback` immediately after capture ends (including on silence timeout, cancellation, or error) is mandatory so CarPlay does not stay stuck in low-bandwidth HFP/mono call audio routing.
+Every termination path (final transcript, silence timeout, no-speech timeout, hard-max timeout, cancel notification, second trigger, error, `SIGTERM`/`SIGINT`) stops the engine tap, closes the recognition task, restores `AVAudioSessionCategoryPlayback` with `AVAudioSessionCategoryOptionMixWithOthers`, and calls `setActive:NO withOptions:AVAudioSessionSetActiveOptionNotifyOthersOnDeactivation` so CarPlay immediately exits HFP/voice audio routing and resumes stereo music.
 
-### Why Google Maps Dispatch Integrates Cleanly With GMapHUD
+### URL Dispatch Bridge & Allowlist
 
-Opening `comgooglemaps://?daddr=<encoded>&directionsmode=driving` delegates route calculation and active turn-by-turn guidance directly to the official Google Maps app, which drives its standard `CPNavigationSession`. Any existing CarPlay HUD consumer (such as GMapHUD) continues receiving navigation metadata transparently without needing any coupling or modification.
+The daemon attempts `LSApplicationWorkspace openSensitiveURL:withOptions:` (`UnlockDevice=NO`, `PromptUnlockDevice=NO`) directly first, with an atomic fallback write to `/var/jb/tmp/carplay-vn-voice-openurl.txt` + Darwin notification `com.hoan.carplayvnvoice.openurl`. SpringBoard opens the file with `O_NOFOLLOW`, unlinks immediately, enforces a 2048-byte limit and strict scheme allowlist (`comgooglemaps://`, `youtubemusic://`, `youtube://`), opens via `LSApplicationWorkspace` (fallback `UIApplication openURL:options:completionHandler:`), and logs only scheme + ok/fail.
+
+### Pure-C99 Core (`core/`)
+
+Portable C99 (`-std=c99 -Wall -Wextra -Werror -pedantic`) with zero external dependencies:
+- Byte-length-preserving UTF-8 Vietnamese case folding.
+- Exact-before-prefix intent matching across navigation (including natural driving phrases), nav stop, YouTube Music (`bat bai`, `bat nhac <query>`, while exact `bat nhac` stays `MEDIA_PLAY`), YouTube, and media controls (`pause`, `play`, `next`, `prev`).
+- Strict RFC-3986 percent-encoding, Google Maps deep-link builder, InnerTube `WEB_REMIX` JSON payload builder, strict 11-character `videoId` extractor, and watch URL builders.
+
+### Rootless Packaging & Maintainer Scripts
+
+The root `Makefile` aggregates `SUBPROJECTS = tweak daemon`, creates `/usr/bin/carplay-vn-voice-ctl -> ../libexec/carplay-vn-voiced` in `after-stage` (without double `/var/jb` prefix), and enforces permissions in `before-package`. `layout/DEBIAN/postinst` and `prerm` use bounded `launchctl` invocations targeting `system/com.hoan.carplayvnvoice` and never call `sbreload`.

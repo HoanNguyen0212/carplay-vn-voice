@@ -1,0 +1,126 @@
+#!/bin/sh
+set -u
+
+JB_PREFIX="/var/jb"
+LAUNCHD_LABEL="com.hoan.carplayvnvoice"
+LAUNCHD_TARGET="system/${LAUNCHD_LABEL}"
+CTL_BIN="${JB_PREFIX}/usr/bin/carplay-vn-voice-ctl"
+DAEMON_BIN="${JB_PREFIX}/usr/libexec/carplay-vn-voiced"
+LAUNCHCTL_DEADLINE_SECONDS=20
+LAUNCHCTL_DELAY=""
+LAUNCHCTL_STUCK=""
+LAUNCHCTL=""
+
+warn() {
+    printf 'carplay-vn-voice: warning: %s\n' "$*" >&2
+}
+
+resolve_delay_command() {
+    for _delay in /bin/sleep /usr/bin/sleep "${JB_PREFIX}/usr/bin/sleep" "${JB_PREFIX}/bin/sleep"; do
+        [ -e "$_delay" ] || continue
+        "$_delay" 0 </dev/null >/dev/null 2>&1 || continue
+        LAUNCHCTL_DELAY="$_delay"
+        return 0
+    done
+    return 1
+}
+
+bounded_run() {
+    [ -n "$LAUNCHCTL_DELAY" ] || return 125
+    "$@" </dev/null >/dev/null 2>&1 &
+    _run_pid=$!
+    (
+        "$LAUNCHCTL_DELAY" "$LAUNCHCTL_DEADLINE_SECONDS"
+        kill -TERM "$_run_pid" 2>/dev/null
+        "$LAUNCHCTL_DELAY" 2
+        kill -KILL "$_run_pid" 2>/dev/null
+    ) </dev/null >/dev/null 2>&1 &
+    _watchdog_pid=$!
+    wait "$_run_pid" 2>/dev/null
+    _run_status=$?
+    kill -TERM "$_watchdog_pid" 2>/dev/null
+    wait "$_watchdog_pid" 2>/dev/null || :
+    if [ "$_run_status" -ge 128 ]; then
+        return 124
+    fi
+    return "$_run_status"
+}
+
+launchctl_run() {
+    [ -z "$LAUNCHCTL_STUCK" ] || return 124
+    bounded_run "$@"
+    _status=$?
+    if [ "$_status" -eq 124 ]; then
+        LAUNCHCTL_STUCK=1
+    fi
+    return "$_status"
+}
+
+resolve_launchctl() {
+    for _candidate in /usr/bin/launchctl /bin/launchctl "${JB_PREFIX}/usr/bin/launchctl" "${JB_PREFIX}/bin/launchctl" /usr/sbin/launchctl /sbin/launchctl; do
+        [ -e "$_candidate" ] || continue
+        launchctl_run "$_candidate" version
+        _status=$?
+        if [ "$_status" -eq 125 ]; then
+            return 1
+        fi
+        if [ "$_status" -ne 126 ] && [ "$_status" -ne 127 ] && [ "$_status" -ne 124 ]; then
+            LAUNCHCTL="$_candidate"
+            return 0
+        fi
+        if [ "$_status" -eq 124 ]; then
+            LAUNCHCTL_STUCK=""
+        fi
+    done
+    return 1
+}
+
+launchd_job_is_loaded() {
+    [ -n "$LAUNCHCTL" ] || return 2
+    launchctl_run "$LAUNCHCTL" print "$LAUNCHD_TARGET"
+    case $? in
+        0) return 0 ;;
+        124|125) return 2 ;;
+        *) return 1 ;;
+    esac
+}
+
+launchd_bootout() {
+    [ -n "$LAUNCHCTL" ] || return 2
+    launchd_job_is_loaded
+    case $? in
+        1) return 0 ;;
+        2) return 2 ;;
+    esac
+    launchctl_run "$LAUNCHCTL" bootout "$LAUNCHD_TARGET"
+    return $?
+}
+
+case "${1:-}" in
+    remove|purge) ;;
+    *) exit 0 ;;
+esac
+
+resolve_delay_command || true
+
+# Best-effort cancel any active voice session before unloading the daemon.
+CANCEL_BIN=""
+if [ -e "$CTL_BIN" ]; then
+    CANCEL_BIN="$CTL_BIN"
+elif [ -e "$DAEMON_BIN" ]; then
+    CANCEL_BIN="$DAEMON_BIN"
+fi
+
+if [ -n "$CANCEL_BIN" ]; then
+    if [ -n "$LAUNCHCTL_DELAY" ]; then
+        bounded_run "$CANCEL_BIN" cancel || warn "could not cancel active session before unload."
+    else
+        "$CANCEL_BIN" cancel </dev/null >/dev/null 2>&1 || warn "could not cancel active session before unload."
+    fi
+fi
+
+if [ -n "$LAUNCHCTL_DELAY" ] && resolve_launchctl; then
+    launchd_bootout >/dev/null 2>&1 || true
+fi
+
+exit 0

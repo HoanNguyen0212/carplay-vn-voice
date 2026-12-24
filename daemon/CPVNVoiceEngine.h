@@ -1,0 +1,45 @@
+#import <Foundation/Foundation.h>
+
+NS_ASSUME_NONNULL_BEGIN
+
+FOUNDATION_EXPORT NSString *const CPVNVersionString;
+FOUNDATION_EXPORT NSString *const CPVNPrefsPath;
+FOUNDATION_EXPORT NSString *const CPVNStatePath;
+FOUNDATION_EXPORT NSString *const CPVNLogPath;
+FOUNDATION_EXPORT NSString *const CPVNOpenURLPath;
+
+FOUNDATION_EXPORT const char *const CPVNNotifyTrigger;
+FOUNDATION_EXPORT const char *const CPVNNotifyCancel;
+FOUNDATION_EXPORT const char *const CPVNNotifyOpenURL;
+
+typedef struct {
+    BOOL enabled;
+    BOOL interceptShortPress;
+    BOOL interceptLongPress;
+    double debounceSec;
+    double noSpeechTimeoutSec;
+    double silenceTimeoutSec;
+    double hardMaxTimeoutSec;
+    BOOL ttsConfirmation;
+} CPVNConfig;
+
+FOUNDATION_EXPORT void CPVNAppendLog(NSString *message);
+FOUNDATION_EXPORT double CPVNMonotonicSeconds(void);
+FOUNDATION_EXPORT CPVNConfig CPVNDefaultConfig(void);
+FOUNDATION_EXPORT NSDictionary<NSString *, id> *CPVNConfigToDict(const CPVNConfig *cfg);
+
+@interface CPVNVoiceEngine : NSObject
+
+- (CPVNConfig)loadConfig;
+- (NSDictionary<NSString *, id> *)readDaemonState;
+- (NSDictionary<NSString *, id> *)buildProbeReport;
+- (NSDictionary<NSString *, id> *)buildStatusReport;
+- (NSDictionary<NSString *, id> *)executeUtterance:(NSString *)utterance dryRun:(BOOL)dryRun;
+
+- (void)handleTrigger;
+- (void)handleCancelWithReason:(NSString *)reason;
+- (void)shutdownForSignal:(int)sig;
+
+@end
+
+NS_ASSUME_NONNULL_END

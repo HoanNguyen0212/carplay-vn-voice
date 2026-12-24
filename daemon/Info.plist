@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleDevelopmentRegion</key>
+	<string>vi</string>
+	<key>CFBundleExecutable</key>
+	<string>carplay-vn-voiced</string>
+	<key>CFBundleIdentifier</key>
+	<string>com.hoan.carplayvnvoice.daemon</string>
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
+	<key>CFBundleName</key>
+	<string>carplay-vn-voiced</string>
+	<key>CFBundleShortVersionString</key>
+	<string>0.2.0</string>
+	<key>CFBundleVersion</key>
+	<string>0.2.0</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>CarPlay VN Voice cần quyền microphone để nhận khẩu lệnh tiếng Việt qua nút vô-lăng CarPlay và tự động khôi phục âm thanh phát nhạc ngay sau khi kết thúc.</string>
+	<key>NSSpeechRecognitionUsageDescription</key>
+	<string>CarPlay VN Voice sử dụng nhận diện giọng nói tiếng Việt (vi-VN) để chuyển khẩu lệnh thành điều hướng Google Maps, phát nhạc YouTube Music hoặc điều khiển phát nhạc.</string>
+</dict>
+</plist>

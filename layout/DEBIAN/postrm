@@ -1,0 +1,23 @@
+#!/bin/sh
+set -u
+
+JB_PREFIX="/var/jb"
+OPENURL_FILE="${JB_PREFIX}/tmp/carplay-vn-voice-openurl.txt"
+STATE_FILE="${JB_PREFIX}/tmp/carplay-vn-voice-state.json"
+DAEMON_LOG="${JB_PREFIX}/tmp/carplay-vn-voice-daemon.log"
+DAEMON_LOG_OLD="${JB_PREFIX}/tmp/carplay-vn-voice-daemon.log.1"
+PROBE_LOG="${JB_PREFIX}/tmp/carplay-vn-voice-probe.log"
+PREFS_FILE="${JB_PREFIX}/var/mobile/Library/Preferences/com.hoan.carplayvnvoice.plist"
+
+case "${1:-}" in
+    remove)
+        rm -f "$OPENURL_FILE" "$STATE_FILE" 2>/dev/null || true
+        ;;
+    purge)
+        rm -f "$OPENURL_FILE" "$STATE_FILE" "$DAEMON_LOG" "$DAEMON_LOG_OLD" "$PROBE_LOG" "$PREFS_FILE" 2>/dev/null || true
+        ;;
+    *)
+        ;;
+esac
+
+exit 0

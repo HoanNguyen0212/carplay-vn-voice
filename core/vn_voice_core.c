@@ -255,6 +255,12 @@ static const cpvn_rule_t CPVN_EXACT_RULES[] = {
     /* Nav stop */
     { "tat dan duong", CPVN_INTENT_NAV_STOP },
     { "tắt dẫn đường", CPVN_INTENT_NAV_STOP },
+    { "dung dan duong", CPVN_INTENT_NAV_STOP },
+    { "dừng dẫn đường", CPVN_INTENT_NAV_STOP },
+    { "huy dan duong", CPVN_INTENT_NAV_STOP },
+    { "hủy dẫn đường", CPVN_INTENT_NAV_STOP },
+    { "tat chi duong", CPVN_INTENT_NAV_STOP },
+    { "tắt chỉ đường", CPVN_INTENT_NAV_STOP },
     { "huy chi duong", CPVN_INTENT_NAV_STOP },
     { "hủy chỉ đường", CPVN_INTENT_NAV_STOP },
     { "dung chi duong", CPVN_INTENT_NAV_STOP },
@@ -262,6 +268,10 @@ static const cpvn_rule_t CPVN_EXACT_RULES[] = {
     /* Media pause */
     { "dung nhac", CPVN_INTENT_MEDIA_PAUSE },
     { "dừng nhạc", CPVN_INTENT_MEDIA_PAUSE },
+    { "dung phat nhac", CPVN_INTENT_MEDIA_PAUSE },
+    { "dừng phát nhạc", CPVN_INTENT_MEDIA_PAUSE },
+    { "tam dung nhac", CPVN_INTENT_MEDIA_PAUSE },
+    { "tạm dừng nhạc", CPVN_INTENT_MEDIA_PAUSE },
     { "tam dung", CPVN_INTENT_MEDIA_PAUSE },
     { "tạm dừng", CPVN_INTENT_MEDIA_PAUSE },
     { "tat nhac", CPVN_INTENT_MEDIA_PAUSE },
@@ -269,11 +279,15 @@ static const cpvn_rule_t CPVN_EXACT_RULES[] = {
     /* Media play / resume */
     { "phat tiep", CPVN_INTENT_MEDIA_PLAY },
     { "phát tiếp", CPVN_INTENT_MEDIA_PLAY },
+    { "tiep tuc phat", CPVN_INTENT_MEDIA_PLAY },
+    { "tiếp tục phát", CPVN_INTENT_MEDIA_PLAY },
     { "tiep tuc", CPVN_INTENT_MEDIA_PLAY },
     { "tiếp tục", CPVN_INTENT_MEDIA_PLAY },
     { "bat nhac", CPVN_INTENT_MEDIA_PLAY },
     { "bật nhạc", CPVN_INTENT_MEDIA_PLAY },
     /* Media next */
+    { "chuyen sang bai tiep theo", CPVN_INTENT_MEDIA_NEXT },
+    { "chuyển sang bài tiếp theo", CPVN_INTENT_MEDIA_NEXT },
     { "bai tiep theo", CPVN_INTENT_MEDIA_NEXT },
     { "bài tiếp theo", CPVN_INTENT_MEDIA_NEXT },
     { "qua bai", CPVN_INTENT_MEDIA_NEXT },
@@ -286,7 +300,9 @@ static const cpvn_rule_t CPVN_EXACT_RULES[] = {
     { "quay lai bai truoc", CPVN_INTENT_MEDIA_PREV },
     { "quay lại bài trước", CPVN_INTENT_MEDIA_PREV },
     { "bai truoc", CPVN_INTENT_MEDIA_PREV },
-    { "bài trước", CPVN_INTENT_MEDIA_PREV }
+    { "bài trước", CPVN_INTENT_MEDIA_PREV },
+    { "lui bai", CPVN_INTENT_MEDIA_PREV },
+    { "lùi bài", CPVN_INTENT_MEDIA_PREV }
 };
 
 /*
@@ -311,10 +327,18 @@ static const cpvn_rule_t CPVN_PREFIX_RULES[] = {
     { "chi duong den", CPVN_INTENT_NAVIGATE },
     { "chỉ đường tới", CPVN_INTENT_NAVIGATE },
     { "chỉ đường đến", CPVN_INTENT_NAVIGATE },
+    { "chi toi toi", CPVN_INTENT_NAVIGATE },
+    { "chi toi den", CPVN_INTENT_NAVIGATE },
+    { "chỉ tôi tới", CPVN_INTENT_NAVIGATE },
+    { "chỉ tôi đến", CPVN_INTENT_NAVIGATE },
     { "dan duong toi", CPVN_INTENT_NAVIGATE },
     { "dan duong den", CPVN_INTENT_NAVIGATE },
     { "dẫn đường tới", CPVN_INTENT_NAVIGATE },
     { "dẫn đường đến", CPVN_INTENT_NAVIGATE },
+    { "dan toi toi", CPVN_INTENT_NAVIGATE },
+    { "dan toi den", CPVN_INTENT_NAVIGATE },
+    { "dẫn tôi tới", CPVN_INTENT_NAVIGATE },
+    { "dẫn tôi đến", CPVN_INTENT_NAVIGATE },
     { "tim duong toi", CPVN_INTENT_NAVIGATE },
     { "tim duong den", CPVN_INTENT_NAVIGATE },
     { "tìm đường tới", CPVN_INTENT_NAVIGATE },
@@ -325,19 +349,25 @@ static const cpvn_rule_t CPVN_PREFIX_RULES[] = {
     { "di den", CPVN_INTENT_NAVIGATE },
     { "đi tới", CPVN_INTENT_NAVIGATE },
     { "đi đến", CPVN_INTENT_NAVIGATE },
-    /* YouTube Music song/music prefixes */
+    { "di ve", CPVN_INTENT_NAVIGATE },
+    { "đi về", CPVN_INTENT_NAVIGATE },
+    /* YouTube Music song/music prefixes (note: bare "bat nhac" stays MEDIA_PLAY via exact rules) */
     { "mo bai", CPVN_INTENT_PLAY_YTMUSIC },
     { "mở bài", CPVN_INTENT_PLAY_YTMUSIC },
     { "phat bai", CPVN_INTENT_PLAY_YTMUSIC },
     { "phát bài", CPVN_INTENT_PLAY_YTMUSIC },
     { "nghe bai", CPVN_INTENT_PLAY_YTMUSIC },
     { "nghe bài", CPVN_INTENT_PLAY_YTMUSIC },
+    { "bat bai", CPVN_INTENT_PLAY_YTMUSIC },
+    { "bật bài", CPVN_INTENT_PLAY_YTMUSIC },
     { "mo nhac", CPVN_INTENT_PLAY_YTMUSIC },
     { "mở nhạc", CPVN_INTENT_PLAY_YTMUSIC },
     { "phat nhac", CPVN_INTENT_PLAY_YTMUSIC },
     { "phát nhạc", CPVN_INTENT_PLAY_YTMUSIC },
     { "nghe nhac", CPVN_INTENT_PLAY_YTMUSIC },
-    { "nghe nhạc", CPVN_INTENT_PLAY_YTMUSIC }
+    { "nghe nhạc", CPVN_INTENT_PLAY_YTMUSIC },
+    { "bat nhac", CPVN_INTENT_PLAY_YTMUSIC },
+    { "bật nhạc", CPVN_INTENT_PLAY_YTMUSIC }
 };
 
 const char *cpvn_intent_name(cpvn_intent_t intent) {
