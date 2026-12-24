@@ -2,6 +2,19 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.2.1] - 2026-12-24
+
+### Fixed
+- Full SpringBoard `SiriActivationService` suppression for CarPlay steering-wheel button IDs `5` (short/steering) and `6` (CarPlay long-press), hooking all 10 verified iOS 15.8.8 selectors (`_shouldRejectActivationWithButtonIdentifier:activationAssertions:`, `prewarmFromButtonIdentifier:longPressInterval:`, `cancelPrewarmFromButtonIdentifier:`, `buttonDownFromButtonIdentifier:timestamp:context:`, `buttonUpFromButtonIdentifier:deviceIdentifier:timestamp:context:`, `buttonLongPressFromButtonIdentifier:context:`, `buttonTapFromButtonIdentifier:`, `activationRequestFromButtonIdentifier:context:`, `handleActivationRequest:`, `handleActivationRequest:systemState:`). Button IDs `1`–`4` (Home/Side/Headset Siri) remain untouched.
+- Treated `com.apple.CarPlayApp` as CarPlay-active inside `CarPlayVNVoiceProbe` so early `CARSessionStatus` async startup no longer skips suppression.
+- Added `application-identifier`, `com.apple.assistant.dictation.prerecorded`, `com.apple.assistant.client`, and `com.apple.developer.siri` entitlements to `daemon/entitlements.plist` to resolve `assistantd` `kAFAssistantErrorDomain` code `1700` rejection (and verified them in CI).
+- Raised LaunchDaemon jetsam limit by adding `POSIXSpawnType = Interactive` and `JetsamProperties` (`JetsamPriority = 10`, `JetsamMemoryLimit = 48` MB).
+
+### Added
+- Configurable `intercept_carplay_btn6` preference (default `true`) in tweak, daemon config, and `status` JSON.
+- Sanitized `speech_error` logging (`domain`, `code`, truncated single-line `desc`, optional `NSUnderlyingErrorKey` domain/code; never transcript text).
+- Silent `carplay-vn-voice-ctl test-stt` CLI check (1.0 s zero-frame 16 kHz mono buffer, never touches `AVAudioSession`, never plays audio).
+
 ## [0.2.0] - 2026-12-24
 
 ### Added

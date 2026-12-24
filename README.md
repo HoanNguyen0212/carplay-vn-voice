@@ -4,7 +4,7 @@
 
 Sử dụng `SFSpeechRecognizer` (`vi-VN`, hỗ trợ nhận diện qua mạng 4G trên chip A9) kết hợp parser C99 thuần, âm báo PCM tổng hợp, và tìm kiếm công khai của YouTube Music (InnerTube).
 
-> **English Summary:** Lightweight standalone iOS 15.8 Dopamine rootless Vietnamese voice control triggered from the CarPlay steering-wheel button (`buttonIdentifier == 5`) for Google Maps navigation, YouTube Music / YouTube playback, and media controls. Packaged as one unified rootless `.deb` (`com.hoan.carplayvnvoice`) containing the CarPlay/SpringBoard intercept tweak and an isolated `mobile` LaunchDaemon/CLI.
+> **English Summary:** Lightweight standalone iOS 15.8 Dopamine rootless Vietnamese voice control triggered from the CarPlay steering-wheel button (`buttonIdentifier` `5` / `6`) for Google Maps navigation, YouTube Music / YouTube playback, and media controls. Packaged as one unified rootless `.deb` (`com.hoan.carplayvnvoice`) containing the CarPlay/SpringBoard intercept tweak and an isolated `mobile` LaunchDaemon/CLI.
 
 ## Cách ly an toàn (Strict Isolation)
 
@@ -12,17 +12,17 @@ Dự án này **độc lập hoàn toàn** với:
 - **GMapHUD** (không chia sẻ mã nguồn, không hook vào Google Maps, VietMap Live hay `CarPlayTemplateUIHost`).
 - **Mazda CMU** (không chỉnh sửa bất kỳ thành phần nào trên CMU).
 
-Tweak (`CarPlayVNVoiceProbe.dylib`) chỉ lọc đúng hai process: `com.apple.springboard` và `com.apple.CarPlayApp`, và chỉ chặn khi `enabled == YES && carPlayConnected == YES && buttonIdentifier == 5` (nút Home Siri và sử dụng ngoài CarPlay không bị ảnh hưởng).
+Tweak (`CarPlayVNVoiceProbe.dylib`) chỉ lọc đúng hai process: `com.apple.springboard` và `com.apple.CarPlayApp`, và chỉ chặn khi `enabled == YES` và đang trong CarPlay với `buttonIdentifier` là `5` hoặc `6` (nút Home/Side/Headset Siri `1`–`4` và sử dụng ngoài CarPlay không bị ảnh hưởng).
 
-## Kiến trúc v0.2.0 (Unified Rootless Package)
+## Kiến trúc v0.2.1 (Unified Rootless Package)
 
 - **Tweak (`tweak/`):** `/var/jb/Library/MobileSubstrate/DynamicLibraries/CarPlayVNVoiceProbe.dylib` (+ `.plist` filter)
-  - Chặn nút vô-lăng CX-5 (`buttonIdentifier == 5`) ở `SiriLongPressButtonSource` (CarPlay) và `SiriActivationService` (SpringBoard), phát Darwin notification `com.hoan.carplayvnvoice.trigger` có debounce.
+  - Chặn nút vô-lăng CX-5 (`buttonIdentifier` `5` / `6`) ở `SiriLongPressButtonSource` (CarPlay) và toàn bộ 10 selector `SiriActivationService` (SpringBoard), phát Darwin notification `com.hoan.carplayvnvoice.trigger` có debounce.
   - Cầu nối mở URL an toàn `com.hoan.carplayvnvoice.openurl` trong SpringBoard, chỉ cho phép `comgooglemaps://`, `youtubemusic://`, `youtube://`.
 - **Daemon & CLI (`daemon/`):** `/var/jb/usr/libexec/carplay-vn-voiced` (symlink `/var/jb/usr/bin/carplay-vn-voice-ctl`)
-  - Chạy dưới quyền `mobile` với `ProcessType = Interactive` qua `/var/jb/Library/LaunchDaemons/com.hoan.carplayvnvoice.plist`.
+  - Chạy dưới quyền `mobile` với `ProcessType`/`POSIXSpawnType = Interactive` và `JetsamMemoryLimit = 48` MB qua `/var/jb/Library/LaunchDaemons/com.hoan.carplayvnvoice.plist`.
   - Thu âm `AVAudioEngine` (ưu tiên `CarAudio`, dự phòng `BluetoothHFP`), phát âm báo WAV PCM in-memory, gọi `SFSpeechRecognizer` (`vi-VN`), và **luôn khôi phục** `AVAudioSessionCategoryPlayback` (`MixWithOthers` + `NotifyOthersOnDeactivation`) trên mọi đường thoát.
-  - Lệnh CLI: `version`, `probe` (read-only), `status`, `dry-run <câu>`, `exec <câu>`, `trigger`, `cancel`.
+  - Lệnh CLI: `version`, `probe` (read-only), `status`, `test-stt` (im lặng, không đụng `AVAudioSession`), `dry-run <câu>`, `exec <câu>`, `trigger`, `cancel`.
 - **Core C99 (`core/`):** Phân tích khẩu lệnh tiếng Việt có dấu / không dấu (dẫn đường, dừng dẫn đường, YouTube Music, YouTube, điều khiển media) + builder URL / InnerTube JSON.
 
 ## Cấu hình (Hot-Reload)
@@ -32,6 +32,7 @@ Tùy chọn lưu tại `/var/jb/var/mobile/Library/Preferences/com.hoan.carplayv
 - `enabled` (bool, mặc định `true`)
 - `intercept_short_press` (bool, mặc định `true`)
 - `intercept_long_press` (bool, mặc định `true`)
+- `intercept_carplay_btn6` (bool, mặc định `true`)
 - `debounce_sec` (double, mặc định `1.5`)
 - `no_speech_timeout_sec` (double, mặc định `4.5`)
 - `silence_timeout_sec` (double, mặc định `1.4`)
@@ -57,7 +58,7 @@ FINALPACKAGE=1 THEOS_PACKAGE_SCHEME=rootless THEOS_PACKAGE_COMPRESSION_TYPE=gzip
 sha256sum -c SHA256SUMS
 
 # Cài đặt / nâng cấp trực tiếp từ v0.1.0
-dpkg -i com.hoan.carplayvnvoice_0.2.0_iphoneos-arm64.deb
+dpkg -i com.hoan.carplayvnvoice_0.2.1_iphoneos-arm64.deb
 sbreload
 
 # Kiểm tra môi trường chỉ đọc

@@ -99,9 +99,11 @@ jobs:
           echo "=== ldid -e (daemon) ==="
           ENTS=$(ldid -e "$BIN")
           echo "$ENTS"
+          echo "$ENTS" | grep -q "application-identifier"
           echo "$ENTS" | grep -q "platform-application"
           echo "$ENTS" | grep -q "kTCCServiceMicrophone"
           echo "$ENTS" | grep -q "kTCCServiceSpeechRecognition"
+          echo "$ENTS" | grep -q "com.apple.assistant.dictation.prerecorded"
           echo "$ENTS" | grep -q "com.apple.springboard.opensensitiveurl"
           echo "$ENTS" | grep -q "com.apple.mediaremote.send-commands"
           echo "$ENTS" | grep -q "com.apple.private.audio.allow-recording"

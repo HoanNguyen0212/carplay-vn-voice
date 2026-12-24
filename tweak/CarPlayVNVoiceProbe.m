@@ -13,8 +13,9 @@
 #import <stdlib.h>
 #import <string.h>
 
-#define CPVN_VERSION "0.2.0"
-#define CPVN_CARPLAY_BTN_ID 5
+#define CPVN_VERSION "0.2.1"
+#define CPVN_CARPLAY_BTN_STEERING 5
+#define CPVN_CARPLAY_BTN_LONGPRESS 6
 
 #define CPVN_PROBE_MAX_LOG_BYTES (128u * 1024u)
 #define CPVN_PROBE_LOG_JB "/var/jb/tmp/carplay-vn-voice-probe.log"
@@ -31,6 +32,7 @@ typedef struct {
     BOOL enabled;
     BOOL interceptShortPress;
     BOOL interceptLongPress;
+    BOOL interceptCarPlayBtn6;
     double debounceSec;
 } cpvn_prefs_t;
 
@@ -41,6 +43,7 @@ static pthread_mutex_t gTriggerMutex = PTHREAD_MUTEX_INITIALIZER;
 static char gLogPath[128] = CPVN_PROBE_LOG_TMP;
 static NSString *gProcessName = @"unknown";
 static BOOL gIsSpringBoard = NO;
+static BOOL gIsCarPlayApp = NO;
 static int gOpenURLNotifyToken = NOTIFY_TOKEN_INVALID;
 
 static BOOL gPrefsLoaded = NO;
@@ -50,6 +53,7 @@ static cpvn_prefs_t gCachedPrefs = {
     .enabled = YES,
     .interceptShortPress = YES,
     .interceptLongPress = YES,
+    .interceptCarPlayBtn6 = YES,
     .debounceSec = 1.5
 };
 
@@ -107,6 +111,7 @@ static cpvn_prefs_t cpvn_default_prefs(void) {
     p.enabled = YES;
     p.interceptShortPress = YES;
     p.interceptLongPress = YES;
+    p.interceptCarPlayBtn6 = YES;
     p.debounceSec = 1.5;
     return p;
 }
@@ -144,6 +149,10 @@ static cpvn_prefs_t cpvn_load_prefs(void) {
             id vLong = dict[@"intercept_long_press"];
             if ([vLong respondsToSelector:@selector(boolValue)]) {
                 p.interceptLongPress = [vLong boolValue];
+            }
+            id vBtn6 = dict[@"intercept_carplay_btn6"];
+            if ([vBtn6 respondsToSelector:@selector(boolValue)]) {
+                p.interceptCarPlayBtn6 = [vBtn6 boolValue];
             }
             id vDebounce = dict[@"debounce_sec"];
             if ([vDebounce respondsToSelector:@selector(doubleValue)]) {
@@ -389,11 +398,41 @@ static BOOL cpvn_is_carplay_connected(void) {
     return cpvn_carplay_connected_state() == 1;
 }
 
+static BOOL cpvn_is_carplay_active_here(void) {
+    if (gIsCarPlayApp) {
+        return YES;
+    }
+    return cpvn_is_carplay_connected();
+}
+
 static NSString *cpvn_carplay_connected_str(void) {
+    if (gIsCarPlayApp) return @"1(app)";
     int st = cpvn_carplay_connected_state();
     if (st == 1) return @"1";
     if (st == 0) return @"0";
     return @"?";
+}
+
+static BOOL cpvn_is_carplay_btn_id(long btnId) {
+    return btnId == CPVN_CARPLAY_BTN_STEERING || btnId == CPVN_CARPLAY_BTN_LONGPRESS;
+}
+
+static BOOL cpvn_matches_carplay_button(long btnId, cpvn_prefs_t prefs, BOOL isLongPress) {
+    if (!prefs.enabled) {
+        return NO;
+    }
+    if (btnId == CPVN_CARPLAY_BTN_STEERING) {
+        return isLongPress ? prefs.interceptLongPress : prefs.interceptShortPress;
+    }
+    if (btnId == CPVN_CARPLAY_BTN_LONGPRESS) {
+        return prefs.interceptCarPlayBtn6 && prefs.interceptLongPress;
+    }
+    return NO;
+}
+
+static BOOL cpvn_matches_carplay_button_any(long btnId, cpvn_prefs_t prefs) {
+    return cpvn_matches_carplay_button(btnId, prefs, NO) ||
+           cpvn_matches_carplay_button(btnId, prefs, YES);
 }
 
 static BOOL cpvn_enc_is_void(const char *t) { return t && t[0] == 'v'; }
@@ -447,8 +486,12 @@ static void cpvn_log_skip_encoding(NSString *clsName, NSString *selName, Method 
 typedef void (*fn_void)(id, SEL);
 typedef void (*fn_void_d)(id, SEL, double);
 typedef id (*fn_id_d)(id, SEL, double);
+typedef void (*fn_void_q)(id, SEL, NSInteger);
+typedef void (*fn_void_q_d)(id, SEL, NSInteger, double);
 typedef void (*fn_void_q_id)(id, SEL, NSInteger, id);
+typedef BOOL (*fn_bool_q_id)(id, SEL, NSInteger, id);
 typedef BOOL (*fn_bool_id)(id, SEL, id);
+typedef BOOL (*fn_bool_id_id)(id, SEL, id, id);
 typedef void (*fn_void_q_d_id)(id, SEL, NSInteger, double, id);
 typedef void (*fn_void_q_id_d_id)(id, SEL, NSInteger, id, double, id);
 
@@ -459,10 +502,16 @@ static fn_id_d gOrig_SLPBS_prep_id = NULL;
 static fn_void_d gOrig_SLPBS_speech_v = NULL;
 static fn_id_d gOrig_SLPBS_speech_id = NULL;
 
-static fn_void_q_id gOrig_SAS_actFromBtn = NULL;
-static fn_bool_id gOrig_SAS_handleActReq = NULL;
+static fn_bool_q_id gOrig_SAS_shouldReject = NULL;
+static fn_void_q_d gOrig_SAS_prewarm = NULL;
+static fn_void_q gOrig_SAS_cancelPrewarm = NULL;
 static fn_void_q_d_id gOrig_SAS_btnDown = NULL;
 static fn_void_q_id_d_id gOrig_SAS_btnUp = NULL;
+static fn_void_q_id gOrig_SAS_btnLongPress = NULL;
+static fn_void_q gOrig_SAS_btnTap = NULL;
+static fn_void_q_id gOrig_SAS_actFromBtn = NULL;
+static fn_bool_id gOrig_SAS_handleActReq = NULL;
+static fn_bool_id_id gOrig_SAS_handleActReqState = NULL;
 
 /* ---- SiriLongPressButtonSource hooks (CarPlay active intercept + passive log) ---- */
 static void hk_SLPBS_didLongPress(id self, SEL _cmd) {
@@ -470,13 +519,13 @@ static void hk_SLPBS_didLongPress(id self, SEL _cmd) {
     @try {
         long btnId = -1;
         BOOL hasBtn = cpvn_query_int_getter(self, @"buttonIdentifier", &btnId);
-        BOOL carPlay = cpvn_is_carplay_connected();
+        BOOL carPlay = cpvn_is_carplay_active_here();
         cpvn_prefs_t prefs = cpvn_load_prefs();
-        if (prefs.enabled && prefs.interceptLongPress && carPlay && hasBtn && btnId == CPVN_CARPLAY_BTN_ID) {
+        if (carPlay && hasBtn && cpvn_matches_carplay_button(btnId, prefs, YES)) {
             BOOL posted = cpvn_post_trigger_debounced(prefs.debounceSec);
             suppress = YES;
-            cpvn_log([NSString stringWithFormat:@"INTERCEPT SiriLongPressButtonSource.didRecognizeLongPress carPlay=1 buttonIdentifier=%ld suppressed=1 trigger_posted=%d",
-                      btnId, posted ? 1 : 0]);
+            cpvn_log([NSString stringWithFormat:@"INTERCEPT SiriLongPressButtonSource.didRecognizeLongPress carPlay=%@ buttonIdentifier=%ld suppressed=1 trigger_posted=%d",
+                      cpvn_carplay_connected_str(), btnId, posted ? 1 : 0]);
         } else {
             cpvn_log([NSString stringWithFormat:@"HIT SiriLongPressButtonSource.didRecognizeLongPress carPlay=%@ buttonIdentifier=%@ suppressed=0",
                       cpvn_carplay_connected_str(), hasBtn ? [NSString stringWithFormat:@"%ld", btnId] : @"?"]);
@@ -492,13 +541,13 @@ static void hk_SLPBS_didSingleUp(id self, SEL _cmd) {
     @try {
         long btnId = -1;
         BOOL hasBtn = cpvn_query_int_getter(self, @"buttonIdentifier", &btnId);
-        BOOL carPlay = cpvn_is_carplay_connected();
+        BOOL carPlay = cpvn_is_carplay_active_here();
         cpvn_prefs_t prefs = cpvn_load_prefs();
-        if (prefs.enabled && prefs.interceptShortPress && carPlay && hasBtn && btnId == CPVN_CARPLAY_BTN_ID) {
+        if (carPlay && hasBtn && cpvn_matches_carplay_button(btnId, prefs, NO)) {
             BOOL posted = cpvn_post_trigger_debounced(prefs.debounceSec);
             suppress = YES;
-            cpvn_log([NSString stringWithFormat:@"INTERCEPT SiriLongPressButtonSource.didRecognizeButtonSinglePressUp carPlay=1 buttonIdentifier=%ld suppressed=1 trigger_posted=%d",
-                      btnId, posted ? 1 : 0]);
+            cpvn_log([NSString stringWithFormat:@"INTERCEPT SiriLongPressButtonSource.didRecognizeButtonSinglePressUp carPlay=%@ buttonIdentifier=%ld suppressed=1 trigger_posted=%d",
+                      cpvn_carplay_connected_str(), btnId, posted ? 1 : 0]);
         } else {
             cpvn_log([NSString stringWithFormat:@"HIT SiriLongPressButtonSource.didRecognizeButtonSinglePressUp carPlay=%@ buttonIdentifier=%@ suppressed=0",
                       cpvn_carplay_connected_str(), hasBtn ? [NSString stringWithFormat:@"%ld", btnId] : @"?"]);
@@ -553,20 +602,165 @@ static id hk_SLPBS_speech_id(id self, SEL _cmd, double timestamp) {
     return gOrig_SLPBS_speech_id ? gOrig_SLPBS_speech_id(self, _cmd, timestamp) : nil;
 }
 
-/* ---- SiriActivationService hooks (SpringBoard active intercept + passive log) ---- */
+/* ---- SiriActivationService hooks (SpringBoard full active intercept for btn 5 & 6) ---- */
+static BOOL hk_SAS_shouldReject(id self, SEL _cmd, NSInteger identifier, id assertions) {
+    BOOL reject = NO;
+    @try {
+        long btnId = (long)identifier;
+        BOOL carPlay = cpvn_is_carplay_active_here();
+        cpvn_prefs_t prefs = cpvn_load_prefs();
+        if (carPlay && cpvn_matches_carplay_button_any(btnId, prefs)) {
+            reject = YES;
+            cpvn_log([NSString stringWithFormat:@"INTERCEPT SiriActivationService._shouldRejectActivationWithButtonIdentifier:activationAssertions: carPlay=%@ buttonIdentifier=%ld reject=1",
+                      cpvn_carplay_connected_str(), btnId]);
+        } else if (cpvn_is_carplay_btn_id(btnId)) {
+            cpvn_log([NSString stringWithFormat:@"HIT SiriActivationService._shouldRejectActivationWithButtonIdentifier:activationAssertions: carPlay=%@ buttonIdentifier=%ld reject=0",
+                      cpvn_carplay_connected_str(), btnId]);
+        }
+    } @catch (NSException *ex) { (void)ex; }
+    if (reject) {
+        return YES;
+    }
+    return gOrig_SAS_shouldReject ? gOrig_SAS_shouldReject(self, _cmd, identifier, assertions) : NO;
+}
+
+static void hk_SAS_prewarm(id self, SEL _cmd, NSInteger identifier, double interval) {
+    BOOL suppress = NO;
+    @try {
+        long btnId = (long)identifier;
+        BOOL carPlay = cpvn_is_carplay_active_here();
+        cpvn_prefs_t prefs = cpvn_load_prefs();
+        if (carPlay && cpvn_matches_carplay_button_any(btnId, prefs)) {
+            suppress = YES;
+            cpvn_log([NSString stringWithFormat:@"INTERCEPT SiriActivationService.prewarmFromButtonIdentifier:longPressInterval: carPlay=%@ buttonIdentifier=%ld suppressed=1",
+                      cpvn_carplay_connected_str(), btnId]);
+        } else if (cpvn_is_carplay_btn_id(btnId)) {
+            cpvn_log([NSString stringWithFormat:@"HIT SiriActivationService.prewarmFromButtonIdentifier:longPressInterval: carPlay=%@ buttonIdentifier=%ld suppressed=0",
+                      cpvn_carplay_connected_str(), btnId]);
+        }
+    } @catch (NSException *ex) { (void)ex; }
+    if (!suppress && gOrig_SAS_prewarm) {
+        gOrig_SAS_prewarm(self, _cmd, identifier, interval);
+    }
+}
+
+static void hk_SAS_cancelPrewarm(id self, SEL _cmd, NSInteger identifier) {
+    BOOL suppress = NO;
+    @try {
+        long btnId = (long)identifier;
+        BOOL carPlay = cpvn_is_carplay_active_here();
+        cpvn_prefs_t prefs = cpvn_load_prefs();
+        if (carPlay && cpvn_matches_carplay_button_any(btnId, prefs)) {
+            suppress = YES;
+            cpvn_log([NSString stringWithFormat:@"INTERCEPT SiriActivationService.cancelPrewarmFromButtonIdentifier: carPlay=%@ buttonIdentifier=%ld suppressed=1",
+                      cpvn_carplay_connected_str(), btnId]);
+        } else if (cpvn_is_carplay_btn_id(btnId)) {
+            cpvn_log([NSString stringWithFormat:@"HIT SiriActivationService.cancelPrewarmFromButtonIdentifier: carPlay=%@ buttonIdentifier=%ld suppressed=0",
+                      cpvn_carplay_connected_str(), btnId]);
+        }
+    } @catch (NSException *ex) { (void)ex; }
+    if (!suppress && gOrig_SAS_cancelPrewarm) {
+        gOrig_SAS_cancelPrewarm(self, _cmd, identifier);
+    }
+}
+
+static void hk_SAS_btnDown(id self, SEL _cmd, NSInteger identifier, double timestamp, id context) {
+    BOOL suppress = NO;
+    @try {
+        long btnId = (long)identifier;
+        BOOL carPlay = cpvn_is_carplay_active_here();
+        cpvn_prefs_t prefs = cpvn_load_prefs();
+        if (carPlay && cpvn_matches_carplay_button_any(btnId, prefs)) {
+            suppress = YES;
+            cpvn_log([NSString stringWithFormat:@"INTERCEPT SiriActivationService.buttonDownFromButtonIdentifier:timestamp:context: carPlay=%@ buttonIdentifier=%ld suppressed=1",
+                      cpvn_carplay_connected_str(), btnId]);
+        } else if (cpvn_is_carplay_btn_id(btnId)) {
+            cpvn_log([NSString stringWithFormat:@"HIT SiriActivationService.buttonDownFromButtonIdentifier:timestamp:context: carPlay=%@ buttonIdentifier=%ld suppressed=0",
+                      cpvn_carplay_connected_str(), btnId]);
+        }
+    } @catch (NSException *ex) { (void)ex; }
+    if (!suppress && gOrig_SAS_btnDown) {
+        gOrig_SAS_btnDown(self, _cmd, identifier, timestamp, context);
+    }
+}
+
+static void hk_SAS_btnUp(id self, SEL _cmd, NSInteger identifier, id deviceIdentifier, double timestamp, id context) {
+    BOOL suppress = NO;
+    @try {
+        long btnId = (long)identifier;
+        BOOL carPlay = cpvn_is_carplay_active_here();
+        cpvn_prefs_t prefs = cpvn_load_prefs();
+        if (carPlay && cpvn_matches_carplay_button_any(btnId, prefs)) {
+            BOOL posted = cpvn_post_trigger_debounced(prefs.debounceSec);
+            suppress = YES;
+            cpvn_log([NSString stringWithFormat:@"INTERCEPT SiriActivationService.buttonUpFromButtonIdentifier:deviceIdentifier:timestamp:context: carPlay=%@ buttonIdentifier=%ld suppressed=1 trigger_posted=%d",
+                      cpvn_carplay_connected_str(), btnId, posted ? 1 : 0]);
+        } else if (cpvn_is_carplay_btn_id(btnId)) {
+            cpvn_log([NSString stringWithFormat:@"HIT SiriActivationService.buttonUpFromButtonIdentifier:deviceIdentifier:timestamp:context: carPlay=%@ buttonIdentifier=%ld suppressed=0",
+                      cpvn_carplay_connected_str(), btnId]);
+        }
+    } @catch (NSException *ex) { (void)ex; }
+    if (!suppress && gOrig_SAS_btnUp) {
+        gOrig_SAS_btnUp(self, _cmd, identifier, deviceIdentifier, timestamp, context);
+    }
+}
+
+static void hk_SAS_btnLongPress(id self, SEL _cmd, NSInteger identifier, id context) {
+    BOOL suppress = NO;
+    @try {
+        long btnId = (long)identifier;
+        BOOL carPlay = cpvn_is_carplay_active_here();
+        cpvn_prefs_t prefs = cpvn_load_prefs();
+        if (carPlay && cpvn_matches_carplay_button(btnId, prefs, YES)) {
+            BOOL posted = cpvn_post_trigger_debounced(prefs.debounceSec);
+            suppress = YES;
+            cpvn_log([NSString stringWithFormat:@"INTERCEPT SiriActivationService.buttonLongPressFromButtonIdentifier:context: carPlay=%@ buttonIdentifier=%ld suppressed=1 trigger_posted=%d",
+                      cpvn_carplay_connected_str(), btnId, posted ? 1 : 0]);
+        } else if (cpvn_is_carplay_btn_id(btnId)) {
+            cpvn_log([NSString stringWithFormat:@"HIT SiriActivationService.buttonLongPressFromButtonIdentifier:context: carPlay=%@ buttonIdentifier=%ld suppressed=0",
+                      cpvn_carplay_connected_str(), btnId]);
+        }
+    } @catch (NSException *ex) { (void)ex; }
+    if (!suppress && gOrig_SAS_btnLongPress) {
+        gOrig_SAS_btnLongPress(self, _cmd, identifier, context);
+    }
+}
+
+static void hk_SAS_btnTap(id self, SEL _cmd, NSInteger identifier) {
+    BOOL suppress = NO;
+    @try {
+        long btnId = (long)identifier;
+        BOOL carPlay = cpvn_is_carplay_active_here();
+        cpvn_prefs_t prefs = cpvn_load_prefs();
+        if (carPlay && cpvn_matches_carplay_button(btnId, prefs, NO)) {
+            BOOL posted = cpvn_post_trigger_debounced(prefs.debounceSec);
+            suppress = YES;
+            cpvn_log([NSString stringWithFormat:@"INTERCEPT SiriActivationService.buttonTapFromButtonIdentifier: carPlay=%@ buttonIdentifier=%ld suppressed=1 trigger_posted=%d",
+                      cpvn_carplay_connected_str(), btnId, posted ? 1 : 0]);
+        } else if (cpvn_is_carplay_btn_id(btnId)) {
+            cpvn_log([NSString stringWithFormat:@"HIT SiriActivationService.buttonTapFromButtonIdentifier: carPlay=%@ buttonIdentifier=%ld suppressed=0",
+                      cpvn_carplay_connected_str(), btnId]);
+        }
+    } @catch (NSException *ex) { (void)ex; }
+    if (!suppress && gOrig_SAS_btnTap) {
+        gOrig_SAS_btnTap(self, _cmd, identifier);
+    }
+}
+
 static void hk_SAS_actFromBtn(id self, SEL _cmd, NSInteger identifier, id context) {
     BOOL suppress = NO;
     @try {
-        BOOL carPlay = cpvn_is_carplay_connected();
+        long btnId = (long)identifier;
+        BOOL carPlay = cpvn_is_carplay_active_here();
         cpvn_prefs_t prefs = cpvn_load_prefs();
-        if (prefs.enabled && (prefs.interceptShortPress || prefs.interceptLongPress) && carPlay && identifier == CPVN_CARPLAY_BTN_ID) {
+        if (carPlay && cpvn_matches_carplay_button_any(btnId, prefs)) {
             BOOL posted = cpvn_post_trigger_debounced(prefs.debounceSec);
             suppress = YES;
-            cpvn_log([NSString stringWithFormat:@"INTERCEPT SiriActivationService.activationRequestFromButtonIdentifier:context: carPlay=1 buttonIdentifier=%ld suppressed=1 trigger_posted=%d",
-                      (long)identifier, posted ? 1 : 0]);
-        } else if (identifier == CPVN_CARPLAY_BTN_ID) {
+            cpvn_log([NSString stringWithFormat:@"INTERCEPT SiriActivationService.activationRequestFromButtonIdentifier:context: carPlay=%@ buttonIdentifier=%ld suppressed=1 trigger_posted=%d",
+                      cpvn_carplay_connected_str(), btnId, posted ? 1 : 0]);
+        } else if (cpvn_is_carplay_btn_id(btnId)) {
             cpvn_log([NSString stringWithFormat:@"HIT SiriActivationService.activationRequestFromButtonIdentifier:context: carPlay=%@ buttonIdentifier=%ld suppressed=0",
-                      cpvn_carplay_connected_str(), (long)identifier]);
+                      cpvn_carplay_connected_str(), btnId]);
         }
     } @catch (NSException *ex) { (void)ex; }
     if (!suppress && gOrig_SAS_actFromBtn) {
@@ -579,14 +773,14 @@ static BOOL hk_SAS_handleActReq(id self, SEL _cmd, id request) {
     @try {
         long btnId = -1;
         BOOL hasBtn = cpvn_request_button_identifier(request, &btnId);
-        BOOL carPlay = cpvn_is_carplay_connected();
+        BOOL carPlay = cpvn_is_carplay_active_here();
         cpvn_prefs_t prefs = cpvn_load_prefs();
-        if (prefs.enabled && (prefs.interceptShortPress || prefs.interceptLongPress) && carPlay && hasBtn && btnId == CPVN_CARPLAY_BTN_ID) {
+        if (carPlay && hasBtn && cpvn_matches_carplay_button_any(btnId, prefs)) {
             BOOL posted = cpvn_post_trigger_debounced(prefs.debounceSec);
             suppress = YES;
-            cpvn_log([NSString stringWithFormat:@"INTERCEPT SiriActivationService.handleActivationRequest: carPlay=1 buttonIdentifier=%ld suppressed=1 trigger_posted=%d",
-                      btnId, posted ? 1 : 0]);
-        } else if (hasBtn && btnId == CPVN_CARPLAY_BTN_ID) {
+            cpvn_log([NSString stringWithFormat:@"INTERCEPT SiriActivationService.handleActivationRequest: carPlay=%@ buttonIdentifier=%ld suppressed=1 trigger_posted=%d",
+                      cpvn_carplay_connected_str(), btnId, posted ? 1 : 0]);
+        } else if (hasBtn && cpvn_is_carplay_btn_id(btnId)) {
             long reqSrc = -1;
             BOOL hasSrc = cpvn_query_int_getter(request, @"requestSource", &reqSrc);
             cpvn_log([NSString stringWithFormat:@"HIT SiriActivationService.handleActivationRequest: carPlay=%@ buttonIdentifier=%ld requestSource=%@ suppressed=0",
@@ -600,28 +794,30 @@ static BOOL hk_SAS_handleActReq(id self, SEL _cmd, id request) {
     return gOrig_SAS_handleActReq ? gOrig_SAS_handleActReq(self, _cmd, request) : NO;
 }
 
-static void hk_SAS_btnDown(id self, SEL _cmd, NSInteger identifier, double timestamp, id context) {
+static BOOL hk_SAS_handleActReqState(id self, SEL _cmd, id request, id systemState) {
+    BOOL suppress = NO;
     @try {
-        if (identifier == CPVN_CARPLAY_BTN_ID) {
-            cpvn_log([NSString stringWithFormat:@"HIT SiriActivationService.buttonDownFromButtonIdentifier:timestamp:context: carPlay=%@ buttonIdentifier=%ld",
-                      cpvn_carplay_connected_str(), (long)identifier]);
+        long btnId = -1;
+        BOOL hasBtn = cpvn_request_button_identifier(request, &btnId);
+        BOOL carPlay = cpvn_is_carplay_active_here();
+        cpvn_prefs_t prefs = cpvn_load_prefs();
+        if (carPlay && hasBtn && cpvn_matches_carplay_button_any(btnId, prefs)) {
+            BOOL posted = cpvn_post_trigger_debounced(prefs.debounceSec);
+            suppress = YES;
+            cpvn_log([NSString stringWithFormat:@"INTERCEPT SiriActivationService.handleActivationRequest:systemState: carPlay=%@ buttonIdentifier=%ld suppressed=1 trigger_posted=%d",
+                      cpvn_carplay_connected_str(), btnId, posted ? 1 : 0]);
+        } else if (hasBtn && cpvn_is_carplay_btn_id(btnId)) {
+            long reqSrc = -1;
+            BOOL hasSrc = cpvn_query_int_getter(request, @"requestSource", &reqSrc);
+            cpvn_log([NSString stringWithFormat:@"HIT SiriActivationService.handleActivationRequest:systemState: carPlay=%@ buttonIdentifier=%ld requestSource=%@ suppressed=0",
+                      cpvn_carplay_connected_str(), btnId,
+                      hasSrc ? [NSString stringWithFormat:@"%ld(%@)", reqSrc, cpvn_source_name((NSInteger)reqSrc)] : @"?"]);
         }
     } @catch (NSException *ex) { (void)ex; }
-    if (gOrig_SAS_btnDown) {
-        gOrig_SAS_btnDown(self, _cmd, identifier, timestamp, context);
+    if (suppress) {
+        return NO;
     }
-}
-
-static void hk_SAS_btnUp(id self, SEL _cmd, NSInteger identifier, id deviceIdentifier, double timestamp, id context) {
-    @try {
-        if (identifier == CPVN_CARPLAY_BTN_ID) {
-            cpvn_log([NSString stringWithFormat:@"HIT SiriActivationService.buttonUpFromButtonIdentifier:deviceIdentifier:timestamp:context: carPlay=%@ buttonIdentifier=%ld",
-                      cpvn_carplay_connected_str(), (long)identifier]);
-        }
-    } @catch (NSException *ex) { (void)ex; }
-    if (gOrig_SAS_btnUp) {
-        gOrig_SAS_btnUp(self, _cmd, identifier, deviceIdentifier, timestamp, context);
-    }
+    return gOrig_SAS_handleActReqState ? gOrig_SAS_handleActReqState(self, _cmd, request, systemState) : NO;
 }
 
 /* ---- Hook installers (ABI-checked) ---- */
@@ -658,14 +854,51 @@ static void cpvn_hook_ts(Class cls, NSString *clsName, NSString *selName,
     cpvn_log_skip_encoding(clsName, selName, m);
 }
 
-static void cpvn_hook_sas_act_from_btn(Class cls) {
-    NSString *selName = @"activationRequestFromButtonIdentifier:context:";
+static void cpvn_hook_sas_void_q(Class cls, NSString *selName, IMP hook, fn_void_q *origOut) {
+    unsigned int argc = 0;
+    Method m = cpvn_find_method(cls, selName, &argc);
+    if (!m) return;
+    if (argc == 3 && cpvn_ret_matches(m, cpvn_enc_is_void) && cpvn_arg_matches(m, 2, cpvn_enc_is_int64)) {
+        MSHookMessageEx(cls, NSSelectorFromString(selName), hook, (IMP *)origOut);
+        cpvn_log([NSString stringWithFormat:@"HOOK_OK SiriActivationService -%@ enc=%s", selName, method_getTypeEncoding(m) ?: "?"]);
+    } else {
+        cpvn_log_skip_encoding(@"SiriActivationService", selName, m);
+    }
+}
+
+static void cpvn_hook_sas_void_q_d(Class cls, NSString *selName, IMP hook, fn_void_q_d *origOut) {
+    unsigned int argc = 0;
+    Method m = cpvn_find_method(cls, selName, &argc);
+    if (!m) return;
+    if (argc == 4 && cpvn_ret_matches(m, cpvn_enc_is_void) &&
+        cpvn_arg_matches(m, 2, cpvn_enc_is_int64) && cpvn_arg_matches(m, 3, cpvn_enc_is_double)) {
+        MSHookMessageEx(cls, NSSelectorFromString(selName), hook, (IMP *)origOut);
+        cpvn_log([NSString stringWithFormat:@"HOOK_OK SiriActivationService -%@ enc=%s", selName, method_getTypeEncoding(m) ?: "?"]);
+    } else {
+        cpvn_log_skip_encoding(@"SiriActivationService", selName, m);
+    }
+}
+
+static void cpvn_hook_sas_void_q_id(Class cls, NSString *selName, IMP hook, fn_void_q_id *origOut) {
     unsigned int argc = 0;
     Method m = cpvn_find_method(cls, selName, &argc);
     if (!m) return;
     if (argc == 4 && cpvn_ret_matches(m, cpvn_enc_is_void) &&
         cpvn_arg_matches(m, 2, cpvn_enc_is_int64) && cpvn_arg_matches(m, 3, cpvn_enc_is_obj)) {
-        MSHookMessageEx(cls, NSSelectorFromString(selName), (IMP)hk_SAS_actFromBtn, (IMP *)&gOrig_SAS_actFromBtn);
+        MSHookMessageEx(cls, NSSelectorFromString(selName), hook, (IMP *)origOut);
+        cpvn_log([NSString stringWithFormat:@"HOOK_OK SiriActivationService -%@ enc=%s", selName, method_getTypeEncoding(m) ?: "?"]);
+    } else {
+        cpvn_log_skip_encoding(@"SiriActivationService", selName, m);
+    }
+}
+
+static void cpvn_hook_sas_bool_q_id(Class cls, NSString *selName, IMP hook, fn_bool_q_id *origOut) {
+    unsigned int argc = 0;
+    Method m = cpvn_find_method(cls, selName, &argc);
+    if (!m) return;
+    if (argc == 4 && cpvn_ret_matches(m, cpvn_enc_is_bool) &&
+        cpvn_arg_matches(m, 2, cpvn_enc_is_int64) && cpvn_arg_matches(m, 3, cpvn_enc_is_obj)) {
+        MSHookMessageEx(cls, NSSelectorFromString(selName), hook, (IMP *)origOut);
         cpvn_log([NSString stringWithFormat:@"HOOK_OK SiriActivationService -%@ enc=%s", selName, method_getTypeEncoding(m) ?: "?"]);
     } else {
         cpvn_log_skip_encoding(@"SiriActivationService", selName, m);
@@ -679,6 +912,20 @@ static void cpvn_hook_sas_handle_act_req(Class cls) {
     if (!m) return;
     if (argc == 3 && cpvn_ret_matches(m, cpvn_enc_is_bool) && cpvn_arg_matches(m, 2, cpvn_enc_is_obj)) {
         MSHookMessageEx(cls, NSSelectorFromString(selName), (IMP)hk_SAS_handleActReq, (IMP *)&gOrig_SAS_handleActReq);
+        cpvn_log([NSString stringWithFormat:@"HOOK_OK SiriActivationService -%@ enc=%s", selName, method_getTypeEncoding(m) ?: "?"]);
+    } else {
+        cpvn_log_skip_encoding(@"SiriActivationService", selName, m);
+    }
+}
+
+static void cpvn_hook_sas_handle_act_req_state(Class cls) {
+    NSString *selName = @"handleActivationRequest:systemState:";
+    unsigned int argc = 0;
+    Method m = cpvn_find_method(cls, selName, &argc);
+    if (!m) return;
+    if (argc == 4 && cpvn_ret_matches(m, cpvn_enc_is_bool) &&
+        cpvn_arg_matches(m, 2, cpvn_enc_is_obj) && cpvn_arg_matches(m, 3, cpvn_enc_is_obj)) {
+        MSHookMessageEx(cls, NSSelectorFromString(selName), (IMP)hk_SAS_handleActReqState, (IMP *)&gOrig_SAS_handleActReqState);
         cpvn_log([NSString stringWithFormat:@"HOOK_OK SiriActivationService -%@ enc=%s", selName, method_getTypeEncoding(m) ?: "?"]);
     } else {
         cpvn_log_skip_encoding(@"SiriActivationService", selName, m);
@@ -865,11 +1112,12 @@ static void cpvn_install_tweak(void) {
     void *carHandle = dlopen("/System/Library/Frameworks/CarPlay.framework/CarPlay", RTLD_LAZY);
     cpvn_prefs_t prefs = cpvn_load_prefs();
 
-    cpvn_log([NSString stringWithFormat:@"INIT v%s active_intercept=1 enabled=%d short=%d long=%d debounce=%.2f siriActivation=%d carPlayFw=%d carPlay=%@",
+    cpvn_log([NSString stringWithFormat:@"INIT v%s active_intercept=1 enabled=%d short=%d long=%d btn6=%d debounce=%.2f siriActivation=%d carPlayFw=%d carPlay=%@",
               CPVN_VERSION,
               prefs.enabled ? 1 : 0,
               prefs.interceptShortPress ? 1 : 0,
               prefs.interceptLongPress ? 1 : 0,
+              prefs.interceptCarPlayBtn6 ? 1 : 0,
               prefs.debounceSec,
               siriHandle != NULL ? 1 : 0,
               carHandle != NULL ? 1 : 0,
@@ -889,10 +1137,16 @@ static void cpvn_install_tweak(void) {
     if (gIsSpringBoard) {
         Class sasCls = NSClassFromString(@"SiriActivationService");
         if (sasCls) {
-            cpvn_hook_sas_act_from_btn(sasCls);
-            cpvn_hook_sas_handle_act_req(sasCls);
+            cpvn_hook_sas_bool_q_id(sasCls, @"_shouldRejectActivationWithButtonIdentifier:activationAssertions:", (IMP)hk_SAS_shouldReject, &gOrig_SAS_shouldReject);
+            cpvn_hook_sas_void_q_d(sasCls, @"prewarmFromButtonIdentifier:longPressInterval:", (IMP)hk_SAS_prewarm, &gOrig_SAS_prewarm);
+            cpvn_hook_sas_void_q(sasCls, @"cancelPrewarmFromButtonIdentifier:", (IMP)hk_SAS_cancelPrewarm, &gOrig_SAS_cancelPrewarm);
             cpvn_hook_sas_btn_down(sasCls);
             cpvn_hook_sas_btn_up(sasCls);
+            cpvn_hook_sas_void_q_id(sasCls, @"buttonLongPressFromButtonIdentifier:context:", (IMP)hk_SAS_btnLongPress, &gOrig_SAS_btnLongPress);
+            cpvn_hook_sas_void_q(sasCls, @"buttonTapFromButtonIdentifier:", (IMP)hk_SAS_btnTap, &gOrig_SAS_btnTap);
+            cpvn_hook_sas_void_q_id(sasCls, @"activationRequestFromButtonIdentifier:context:", (IMP)hk_SAS_actFromBtn, &gOrig_SAS_actFromBtn);
+            cpvn_hook_sas_handle_act_req(sasCls);
+            cpvn_hook_sas_handle_act_req_state(sasCls);
         }
         cpvn_register_openurl_bridge();
     }
@@ -905,7 +1159,8 @@ static void cpvn_probe_ctor(void) {
         NSString *bundleID = [[NSBundle mainBundle] bundleIdentifier] ?: @"";
         gProcessName = [[NSProcessInfo processInfo] processName] ?: bundleID;
         gIsSpringBoard = [bundleID isEqualToString:@"com.apple.springboard"];
-        if (!gIsSpringBoard && ![bundleID isEqualToString:@"com.apple.CarPlayApp"]) {
+        gIsCarPlayApp = [bundleID isEqualToString:@"com.apple.CarPlayApp"];
+        if (!gIsSpringBoard && !gIsCarPlayApp) {
             return;
         }
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)),

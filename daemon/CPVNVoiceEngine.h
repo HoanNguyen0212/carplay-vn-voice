@@ -16,6 +16,7 @@ typedef struct {
     BOOL enabled;
     BOOL interceptShortPress;
     BOOL interceptLongPress;
+    BOOL interceptCarPlayBtn6;
     double debounceSec;
     double noSpeechTimeoutSec;
     double silenceTimeoutSec;
@@ -34,6 +35,7 @@ FOUNDATION_EXPORT NSDictionary<NSString *, id> *CPVNConfigToDict(const CPVNConfi
 - (NSDictionary<NSString *, id> *)readDaemonState;
 - (NSDictionary<NSString *, id> *)buildProbeReport;
 - (NSDictionary<NSString *, id> *)buildStatusReport;
+- (NSDictionary<NSString *, id> *)runSilentSpeechTest;
 - (NSDictionary<NSString *, id> *)executeUtterance:(NSString *)utterance dryRun:(BOOL)dryRun;
 
 - (void)handleTrigger;

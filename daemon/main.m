@@ -32,6 +32,7 @@ static void CPVNPrintUsage(const char *argv0) {
             "  version|--version    Print version (%s)\n"
             "  probe                Read-only environment & capability JSON\n"
             "  status               Print config and daemon state JSON\n"
+            "  test-stt             Silent SFSpeechRecognizer auth/callback check JSON\n"
             "  dry-run <utterance>  Parse intent & resolve URL without launching\n"
             "  exec <utterance>     Parse and execute intent immediately\n"
             "  trigger              Post %s\n"
@@ -116,6 +117,11 @@ int main(int argc, const char *argv[]) {
         }
         if (strcmp(cmd, "status") == 0) {
             return CPVNPrintJSON([engine buildStatusReport]);
+        }
+        if (strcmp(cmd, "test-stt") == 0) {
+            NSDictionary *res = [engine runSilentSpeechTest];
+            CPVNPrintJSON(res);
+            return [res[@"auth_rejected_1700"] boolValue] ? 1 : 0;
         }
         if (strcmp(cmd, "dry-run") == 0) {
             if (argc < 3) {

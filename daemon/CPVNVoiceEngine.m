@@ -21,7 +21,7 @@
 #define M_PI 3.14159265358979323846
 #endif
 
-NSString *const CPVNVersionString = @"0.2.0";
+NSString *const CPVNVersionString = @"0.2.1";
 NSString *const CPVNPrefsPath = @"/var/jb/var/mobile/Library/Preferences/com.hoan.carplayvnvoice.plist";
 NSString *const CPVNStatePath = @"/var/jb/tmp/carplay-vn-voice-state.json";
 NSString *const CPVNLogPath = @"/var/jb/tmp/carplay-vn-voice-daemon.log";
@@ -86,6 +86,7 @@ CPVNConfig CPVNDefaultConfig(void) {
     cfg.enabled = YES;
     cfg.interceptShortPress = YES;
     cfg.interceptLongPress = YES;
+    cfg.interceptCarPlayBtn6 = YES;
     cfg.debounceSec = 1.5;
     cfg.noSpeechTimeoutSec = 4.5;
     cfg.silenceTimeoutSec = 1.4;
@@ -99,6 +100,7 @@ NSDictionary<NSString *, id> *CPVNConfigToDict(const CPVNConfig *cfg) {
         @"enabled": @(cfg->enabled),
         @"intercept_short_press": @(cfg->interceptShortPress),
         @"intercept_long_press": @(cfg->interceptLongPress),
+        @"intercept_carplay_btn6": @(cfg->interceptCarPlayBtn6),
         @"debounce_sec": @(cfg->debounceSec),
         @"no_speech_timeout_sec": @(cfg->noSpeechTimeoutSec),
         @"silence_timeout_sec": @(cfg->silenceTimeoutSec),
@@ -287,6 +289,21 @@ static NSString *CPVNAuthStatusLabel(SFSpeechRecognizerAuthorizationStatus st) {
     return @"unknown";
 }
 
+static NSString *CPVNSanitizeErrorDesc(NSString *raw, NSUInteger maxLen) {
+    if (!raw || raw.length == 0) {
+        return @"";
+    }
+    NSMutableString *s = [raw mutableCopy];
+    [s replaceOccurrencesOfString:@"\r\n" withString:@" " options:0 range:NSMakeRange(0, s.length)];
+    [s replaceOccurrencesOfString:@"\n" withString:@" " options:0 range:NSMakeRange(0, s.length)];
+    [s replaceOccurrencesOfString:@"\r" withString:@" " options:0 range:NSMakeRange(0, s.length)];
+    NSString *trimmed = [s stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if (trimmed.length > maxLen) {
+        return [trimmed substringToIndex:maxLen];
+    }
+    return trimmed;
+}
+
 typedef NS_ENUM(NSInteger, CPVNVoiceState) {
     CPVNVoiceStateIdle = 0,
     CPVNVoiceStateStarting = 1,
@@ -370,6 +387,8 @@ typedef NS_ENUM(NSInteger, CPVNVoiceState) {
             if ([v respondsToSelector:@selector(boolValue)]) cfg.interceptShortPress = [v boolValue];
             v = dict[@"intercept_long_press"];
             if ([v respondsToSelector:@selector(boolValue)]) cfg.interceptLongPress = [v boolValue];
+            v = dict[@"intercept_carplay_btn6"];
+            if ([v respondsToSelector:@selector(boolValue)]) cfg.interceptCarPlayBtn6 = [v boolValue];
             v = dict[@"debounce_sec"];
             if ([v respondsToSelector:@selector(doubleValue)]) {
                 double d = [v doubleValue];
@@ -544,6 +563,147 @@ typedef NS_ENUM(NSInteger, CPVNVoiceState) {
         @"version": CPVNVersionString,
         @"config": CPVNConfigToDict(&cfg),
         @"daemon_state": [self readDaemonState]
+    };
+}
+
+- (NSDictionary<NSString *, id> *)runSilentSpeechTest {
+    /* Strictly silent: NEVER touch AVAudioSession or play audio/chimes. */
+    BOOL localeSupported = NO;
+    NSLocale *viLoc = CPVNPickVietnameseSpeechLocale(&localeSupported);
+    SFSpeechRecognizerAuthorizationStatus auth = [SFSpeechRecognizer authorizationStatus];
+    SFSpeechRecognizer *rec = [[SFSpeechRecognizer alloc] initWithLocale:viLoc];
+    BOOL isAvail = rec ? rec.isAvailable : NO;
+
+    if (!rec) {
+        return @{
+            @"version": CPVNVersionString,
+            @"locale": viLoc.localeIdentifier ?: @"vi-VN",
+            @"locale_supported": @(localeSupported),
+            @"auth_status": CPVNAuthStatusLabel(auth),
+            @"auth_status_code": @((long)auth),
+            @"is_available": @NO,
+            @"callback_received": @NO,
+            @"timed_out": @NO,
+            @"error_domain": @"CPVNLocalError",
+            @"error_code": @(-1),
+            @"error_desc": @"SFSpeechRecognizer init returned nil",
+            @"underlying_domain": [NSNull null],
+            @"underlying_code": [NSNull null],
+            @"got_final_result": @NO,
+            @"auth_rejected_1700": @NO,
+            @"writes_performed": @0
+        };
+    }
+
+    /* Dedicated background queue so waiting on semaphore on main thread cannot deadlock. */
+    NSOperationQueue *cbQueue = [[NSOperationQueue alloc] init];
+    cbQueue.maxConcurrentOperationCount = 1;
+    rec.queue = cbQueue;
+
+    SFSpeechAudioBufferRecognitionRequest *req = [[SFSpeechAudioBufferRecognitionRequest alloc] init];
+    req.shouldReportPartialResults = YES;
+    req.requiresOnDeviceRecognition = NO;
+
+    AVAudioFormat *fmt = [[AVAudioFormat alloc] initStandardFormatWithSampleRate:16000.0 channels:1];
+    AVAudioPCMBuffer *buf = [[AVAudioPCMBuffer alloc] initWithPCMFormat:fmt frameCapacity:16000];
+    buf.frameLength = 16000;
+    if (buf.floatChannelData && buf.floatChannelData[0]) {
+        memset(buf.floatChannelData[0], 0, 16000 * sizeof(float));
+    }
+    [req appendAudioPCMBuffer:buf];
+    [req endAudio];
+
+    NSObject *lockObj = [[NSObject alloc] init];
+    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+    __block BOOL done = NO;
+    __block BOOL callbackReceived = NO;
+    __block BOOL gotFinal = NO;
+    __block BOOL hasError = NO;
+    __block NSString *errDomain = nil;
+    __block NSInteger errCode = 0;
+    __block NSString *errDesc = @"";
+    __block BOOL hasUnderlying = NO;
+    __block NSString *underDomain = nil;
+    __block NSInteger underCode = 0;
+
+    SFSpeechRecognitionTask *task = [rec recognitionTaskWithRequest:req resultHandler:^(SFSpeechRecognitionResult *result, NSError *error) {
+        BOOL shouldSignal = NO;
+        @synchronized (lockObj) {
+            callbackReceived = YES;
+            if (error != nil && !done) {
+                hasError = YES;
+                errDomain = [error.domain copy];
+                errCode = error.code;
+                errDesc = CPVNSanitizeErrorDesc(error.localizedDescription, 120);
+                NSError *underlying = error.userInfo[NSUnderlyingErrorKey];
+                if ([underlying isKindOfClass:[NSError class]]) {
+                    hasUnderlying = YES;
+                    underDomain = [underlying.domain copy];
+                    underCode = underlying.code;
+                }
+                done = YES;
+                shouldSignal = YES;
+            } else if (result != nil && result.isFinal && !done) {
+                /* Never record or return transcript text. */
+                gotFinal = YES;
+                done = YES;
+                shouldSignal = YES;
+            }
+        }
+        if (shouldSignal) {
+            dispatch_semaphore_signal(sem);
+        }
+    }];
+
+    long waitRc = dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(5.0 * NSEC_PER_SEC)));
+    BOOL timedOut = (waitRc != 0);
+    if (task) {
+        [task cancel];
+    }
+    [cbQueue cancelAllOperations];
+
+    BOOL snapCallback = NO;
+    BOOL snapGotFinal = NO;
+    BOOL snapHasError = NO;
+    NSString *snapErrDomain = nil;
+    NSInteger snapErrCode = 0;
+    NSString *snapErrDesc = @"";
+    BOOL snapHasUnderlying = NO;
+    NSString *snapUnderDomain = nil;
+    NSInteger snapUnderCode = 0;
+    @synchronized (lockObj) {
+        snapCallback = callbackReceived;
+        snapGotFinal = gotFinal;
+        snapHasError = hasError;
+        snapErrDomain = errDomain;
+        snapErrCode = errCode;
+        snapErrDesc = errDesc;
+        snapHasUnderlying = hasUnderlying;
+        snapUnderDomain = underDomain;
+        snapUnderCode = underCode;
+    }
+
+    BOOL rejected1700 = snapHasError &&
+                        [snapErrDomain isEqualToString:@"kAFAssistantErrorDomain"] &&
+                        (snapErrCode == 1700);
+
+    return @{
+        @"version": CPVNVersionString,
+        @"locale": viLoc.localeIdentifier ?: @"vi-VN",
+        @"locale_supported": @(localeSupported),
+        @"auth_status": CPVNAuthStatusLabel(auth),
+        @"auth_status_code": @((long)auth),
+        @"is_available": @(isAvail),
+        @"callback_received": @(snapCallback),
+        @"timed_out": @(timedOut),
+        @"error_domain": snapErrDomain ?: [NSNull null],
+        @"error_code": snapHasError ? @((long)snapErrCode) : [NSNull null],
+        @"error_desc": snapErrDesc ?: @"",
+        @"underlying_domain": snapUnderDomain ?: [NSNull null],
+        @"underlying_code": snapHasUnderlying ? @((long)snapUnderCode) : [NSNull null],
+        @"got_final_result": @(snapGotFinal),
+        @"auth_rejected_1700": @(rejected1700),
+        @"writes_performed": @0
     };
 }
 
@@ -1167,7 +1327,16 @@ typedef NS_ENUM(NSInteger, CPVNVoiceState) {
                 }
             }
             if (error != nil && !strongSelf.sessionFinishing) {
-                CPVNAppendLog([NSString stringWithFormat:@"speech_error domain=%@ code=%ld", error.domain ?: @"?", (long)error.code]);
+                NSString *errDesc = CPVNSanitizeErrorDesc(error.localizedDescription, 120);
+                NSError *underlying = error.userInfo[NSUnderlyingErrorKey];
+                if ([underlying isKindOfClass:[NSError class]]) {
+                    CPVNAppendLog([NSString stringWithFormat:@"speech_error domain=%@ code=%ld desc=\"%@\" underlying_domain=%@ underlying_code=%ld",
+                                   error.domain ?: @"?", (long)error.code, errDesc,
+                                   underlying.domain ?: @"?", (long)underlying.code]);
+                } else {
+                    CPVNAppendLog([NSString stringWithFormat:@"speech_error domain=%@ code=%ld desc=\"%@\"",
+                                   error.domain ?: @"?", (long)error.code, errDesc]);
+                }
                 NSString *text = strongSelf.bestTranscript;
                 if (text && text.length > 0) {
                     [strongSelf finishSessionLockedSeq:seq transcript:text reason:@"partial_before_error" cancelTask:YES];
