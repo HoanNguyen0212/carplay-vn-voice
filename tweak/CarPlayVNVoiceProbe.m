@@ -13,7 +13,7 @@
 #import <stdlib.h>
 #import <string.h>
 
-#define CPVN_VERSION "0.2.2"
+#define CPVN_VERSION "0.2.3"
 #define CPVN_CARPLAY_BTN_STEERING 5
 #define CPVN_CARPLAY_BTN_LONGPRESS 6
 
@@ -1194,16 +1194,49 @@ static id cpvn_carplay_dashboard_instance(void) {
     return nil;
 }
 
-static id cpvn_carplay_app_info_if_allowed(id appLib, SEL appInfoSel, id envCfg, SEL policySel, NSString *bundleId) {
-    if (!appLib || !appInfoSel || !bundleId || bundleId.length == 0) {
+static id cpvn_carplay_application_library(void) {
+    UIApplication *app = [UIApplication sharedApplication];
+    SEL libSel = NSSelectorFromString(@"sharedApplicationLibrary");
+    if (app && libSel && [app respondsToSelector:libSel]) {
+        @try {
+            id lib = ((id (*)(id, SEL))objc_msgSend)(app, libSel);
+            if (lib) {
+                return lib;
+            }
+        } @catch (NSException *ex) {
+            (void)ex;
+        }
+    }
+    return cpvn_shared_instance(@"CARApplicationLibrary", @"sharedApplicationLibrary");
+}
+
+static id cpvn_carplay_app_info_if_allowed(id appLib, SEL appInfoSel, id idMap, id envCfg, SEL policySel, NSString *bundleId, const char **outSrc) {
+    if (!bundleId || bundleId.length == 0) {
         return nil;
     }
     id info = nil;
-    @try {
-        info = ((id (*)(id, SEL, id))objc_msgSend)(appLib, appInfoSel, bundleId);
-    } @catch (NSException *ex) {
-        (void)ex;
-        return nil;
+    const char *src = NULL;
+    if (appLib && appInfoSel && [appLib respondsToSelector:appInfoSel]) {
+        @try {
+            info = ((id (*)(id, SEL, id))objc_msgSend)(appLib, appInfoSel, bundleId);
+        } @catch (NSException *ex) {
+            (void)ex;
+            info = nil;
+        }
+        if (info) {
+            src = "app";
+        }
+    }
+    if (!info && idMap && [idMap isKindOfClass:[NSDictionary class]]) {
+        @try {
+            info = [(NSDictionary *)idMap objectForKey:bundleId];
+        } @catch (NSException *ex) {
+            (void)ex;
+            info = nil;
+        }
+        if (info) {
+            src = "map";
+        }
     }
     if (!info) {
         return nil;
@@ -1215,6 +1248,9 @@ static id cpvn_carplay_app_info_if_allowed(id appLib, SEL appInfoSel, id envCfg,
         id policy = ((id (*)(id, SEL, id))objc_msgSend)(envCfg, policySel, info);
         BOOL canDisplay = NO;
         if (policy && cpvn_query_bool_getter(policy, @"canDisplayOnCarScreen", &canDisplay) && canDisplay) {
+            if (outSrc) {
+                *outSrc = src;
+            }
             return info;
         }
     } @catch (NSException *ex) {
@@ -1299,9 +1335,22 @@ static void cpvn_handle_carplay_openurl_notify(void) {
             cpvn_log([NSString stringWithFormat:@"CARPLAY_OPENURL seq=%llu scheme=%@ bundle=none ok=0 reason=no_dashboard", (unsigned long long)seq, allowedScheme]);
             return;
         }
-        id appLib = cpvn_shared_instance(@"CARApplicationLibrary", @"sharedApplicationLibrary");
+        id appLib = cpvn_carplay_application_library();
         SEL appInfoSel = NSSelectorFromString(@"applicationInfoForBundleIdentifier:");
-        if (!appLib || !appInfoSel || ![appLib respondsToSelector:appInfoSel]) {
+        BOOL hasAppLib = (appLib && appInfoSel && [appLib respondsToSelector:appInfoSel]);
+        id idMap = nil;
+        SEL idMapSel = NSSelectorFromString(@"identifierToAppInfoMap");
+        if (idMapSel && [dashboard respondsToSelector:idMapSel]) {
+            @try {
+                id candidateMap = ((id (*)(id, SEL))objc_msgSend)(dashboard, idMapSel);
+                if ([candidateMap isKindOfClass:[NSDictionary class]]) {
+                    idMap = candidateMap;
+                }
+            } @catch (NSException *ex) {
+                (void)ex;
+            }
+        }
+        if (!hasAppLib && !idMap) {
             cpvn_carplay_openurl_ack(seq, 3ULL);
             cpvn_log([NSString stringWithFormat:@"CARPLAY_OPENURL seq=%llu scheme=%@ bundle=none ok=0 reason=no_app_library", (unsigned long long)seq, allowedScheme]);
             return;
@@ -1326,11 +1375,14 @@ static void cpvn_handle_carplay_openurl_notify(void) {
 
         NSString *resolvedBundle = nil;
         id resolvedAppInfo = nil;
+        const char *resolvedSrc = "none";
         if (preferredBundle) {
-            id info = cpvn_carplay_app_info_if_allowed(appLib, appInfoSel, envCfg, policySel, preferredBundle);
+            const char *src = NULL;
+            id info = cpvn_carplay_app_info_if_allowed(hasAppLib ? appLib : nil, appInfoSel, idMap, envCfg, policySel, preferredBundle, &src);
             if (info) {
                 resolvedAppInfo = info;
                 resolvedBundle = preferredBundle;
+                resolvedSrc = src ?: "none";
             }
         }
         if (!resolvedAppInfo) {
@@ -1349,10 +1401,12 @@ static void cpvn_handle_carplay_openurl_notify(void) {
                             continue;
                         }
                         NSString *bid = (NSString *)bidObj;
-                        id info = cpvn_carplay_app_info_if_allowed(appLib, appInfoSel, envCfg, policySel, bid);
+                        const char *src = NULL;
+                        id info = cpvn_carplay_app_info_if_allowed(hasAppLib ? appLib : nil, appInfoSel, idMap, envCfg, policySel, bid, &src);
                         if (info) {
                             resolvedAppInfo = info;
                             resolvedBundle = bid;
+                            resolvedSrc = src ?: "none";
                             break;
                         }
                     }
@@ -1419,8 +1473,8 @@ static void cpvn_handle_carplay_openurl_notify(void) {
         }
         ((void (*)(id, SEL, id))objc_msgSend)(dashboard, handleSel, event);
         cpvn_carplay_openurl_ack(seq, 1ULL);
-        cpvn_log([NSString stringWithFormat:@"CARPLAY_OPENURL seq=%llu scheme=%@ bundle=%@ ok=1 reason=dispatched",
-                  (unsigned long long)seq, allowedScheme, resolvedBundle ?: @"none"]);
+        cpvn_log([NSString stringWithFormat:@"CARPLAY_OPENURL seq=%llu scheme=%@ bundle=%@ ok=1 reason=dispatched app_lib_src=%s",
+                  (unsigned long long)seq, allowedScheme, resolvedBundle ?: @"none", resolvedSrc]);
     } @catch (NSException *ex) {
         cpvn_carplay_openurl_ack(seq, 3ULL);
         cpvn_log([NSString stringWithFormat:@"CARPLAY_OPENURL seq=%llu scheme=%@ bundle=none ok=0 reason=exception ex=%@",

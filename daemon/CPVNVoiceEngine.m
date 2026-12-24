@@ -21,7 +21,7 @@
 #define M_PI 3.14159265358979323846
 #endif
 
-NSString *const CPVNVersionString = @"0.2.2";
+NSString *const CPVNVersionString = @"0.2.3";
 NSString *const CPVNPrefsPath = @"/var/jb/var/mobile/Library/Preferences/com.hoan.carplayvnvoice.plist";
 NSString *const CPVNStatePath = @"/var/jb/tmp/carplay-vn-voice-state.json";
 NSString *const CPVNLogPath = @"/var/jb/tmp/carplay-vn-voice-daemon.log";

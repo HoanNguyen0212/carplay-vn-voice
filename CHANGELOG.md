@@ -2,6 +2,12 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.2.3] - 2026-12-24
+
+### Fixed
+- Fixed `CARApplication` `-sharedApplicationLibrary` lookup in `CarPlayVNVoiceProbe` for iOS 15.8.8 `CarPlay.app` (class `CARApplicationLibrary` does not exist; `-sharedApplicationLibrary` is an instance method on `[UIApplication sharedApplication]` returning the `FBSApplicationLibrary` configured with `CARApplicationInfo`), keeping class lookup only as a future-iOS fallback.
+- Added `CARDashboard -identifierToAppInfoMap` `NSDictionary` fallback for resolving `CARApplicationInfo` before validating `policyForApplicationInfo:` and `canDisplayOnCarScreen`, and logged `app_lib_src=app|map` on `CARPLAY_OPENURL ok=1`.
+
 ## [0.2.2] - 2026-12-24
 
 ### Fixed
