@@ -13,9 +13,9 @@
 	<key>CFBundleName</key>
 	<string>carplay-vn-voiced</string>
 	<key>CFBundleShortVersionString</key>
-	<string>0.2.3</string>
+	<string>0.3.0</string>
 	<key>CFBundleVersion</key>
-	<string>0.2.3</string>
+	<string>0.3.0</string>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>CarPlay VN Voice cần quyền microphone để nhận khẩu lệnh tiếng Việt qua nút vô-lăng CarPlay và tự động khôi phục âm thanh phát nhạc ngay sau khi kết thúc.</string>
 	<key>NSSpeechRecognitionUsageDescription</key>

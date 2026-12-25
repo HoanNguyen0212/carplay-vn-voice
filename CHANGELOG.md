@@ -2,6 +2,25 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.3.0] - 2026-12-25
+
+### Added
+- **CarPlay Voice HUD overlay** (`tweak/CarPlayVNVoiceProbe.m` + `daemon/CPVNVoiceEngine.m`):
+  - Passive non-key `CPVNHudWindow` (`_canBecomeKeyWindow -> NO`, `canBecomeFocused -> NO`, `hitTest:withEvent: -> nil`, never `makeKeyAndVisible`) attached to `CARDashboard.windowScene`, positioned above `statusBarWindow` and `notificationWindow` (clamped `<= 2500.0`), respecting `statusBarInsets` on left- or right-hand drive layouts.
+  - Compact dark frosted-glass floating pill (`UIBlurEffectStyleSystemChromeMaterialDark`, `cornerRadius = 18`, 1.5 pt phase-colored border: cyan listening / amber processing / green result / coral error) with 4 animated audio-level waveform bars during listening, Vietnamese title/subtitle labels, 0.18s slide/fade-in and 0.22s fade-out, `seq`-keyed auto-hide, and 15-second hard safety auto-hide.
+  - Atomic JSON IPC (`/var/jb/tmp/carplay-vn-voice-hud.json`, `0644`, max 4096 bytes, `O_NOFOLLOW` read) + Darwin notification `com.hoan.carplayvnvoice.hud`, emitting listening, live throttled (~120 ms) mic RMS levels, live partial transcripts, processing, result, error, and hide events.
+  - New `carplay-vn-voice-ctl hud-test [phase] [title] [subtitle]` CLI command.
+- **Bundled Vietnamese neural voice prompts + system TTS fallback:**
+  - 10 pre-rendered `vi-VN-HoaiMyNeural` AAC mono 24 kHz clips bundled at `/var/jb/Library/Application Support/CarPlayVNVoice/voices/` (`nav_start`, `nav_stop`, `music_start`, `media_pause`, `media_play`, `media_next`, `media_prev`, `no_speech`, `unknown_cmd`, `not_found`).
+  - Synchronous bounded `AVAudioPlayer` playback (`AVAudioPlayerDelegate` + `dispatch_semaphore_t`, max wait `2.8s`) wired into session completion for both success intents and `no_speech` / `unknown_intent` / `video_not_found` errors.
+  - Configurable `voice_prompt_mode` (`bundled_first` default, `system_first`, `bundled_only`, `system_only`, `off`) and `hud_enabled` (default `true`).
+- **YouTube Music CarBridge routing & CarPlay app dump diagnostic:**
+  - Configurable `ytm_route_mode` (`carbridge` default, `phone_only`, `carplay_native`), `ytm_carbridge_bundle_id`, `carbridge_portal_bundle_id`, and `ytm_open_carbridge_portal` (default `true`).
+  - In `carbridge` mode, `youtubemusic://` / `youtube://` launches the full jailbroken app on iPhone (unless `ytm_carbridge_bundle_id` overrides directly), then posts `com.hoan.carplayvnvoice.carplay_focus` (`.ack`) so `CarPlay.app` brings the CarBridge-bridged app or Portal forward without triggering the stock native CarPlay audio template. Google Maps (`comgooglemaps://`) and Apple Maps (`maps://`) stay 100% native `CARDashboard` first.
+  - New read-only `carplay-vn-voice-ctl dump-carplay` CLI command (`com.hoan.carplayvnvoice.carplay_dump` / `.ack` -> `/var/jb/tmp/carplay-vn-voice-carplay-apps.json`) dumping dashboard geometry, `statusBarInsets`, window levels, `identifierToAppInfoMap` flags, URL handlers, and detected CarBridge plist keys.
+  - Extended `probe` JSON with `bundled_voices_dir`, `bundled_voices_count`, `voice_prompt_mode`, `hud_enabled`, and `ytm_route_mode`.
+- **Packaging & CI:** Added `QuartzCore` to `tweak/Makefile`, staging chmod rules for the `voices/` directory and `.m4a` clips in root `Makefile`, and `.github/workflows/build.yml` `verify-deb` checks asserting all 10 voice clips are present.
+
 ## [0.2.3] - 2026-12-24
 
 ### Fixed

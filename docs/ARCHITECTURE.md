@@ -81,4 +81,22 @@ Portable C99 (`-std=c99 -Wall -Wextra -Werror -pedantic`) with zero external dep
 
 ### Rootless Packaging & Maintainer Scripts
 
-The root `Makefile` aggregates `SUBPROJECTS = tweak daemon`, creates `/usr/bin/carplay-vn-voice-ctl -> ../libexec/carplay-vn-voiced` in `after-stage` (without double `/var/jb` prefix), and enforces permissions in `before-package`. `layout/DEBIAN/postinst` and `prerm` use bounded `launchctl` invocations targeting `system/com.hoan.carplayvnvoice` and never call `sbreload`.
+The root `Makefile` aggregates `SUBPROJECTS = tweak daemon`, creates `/usr/bin/carplay-vn-voice-ctl -> ../libexec/carplay-vn-voiced` in `after-stage` (without double `/var/jb` prefix), and enforces permissions in `before-package` (including `0755` on `/Library/Application Support/CarPlayVNVoice/voices` and `0644` on all 10 bundled `.m4a` clips). `layout/DEBIAN/postinst` and `prerm` use bounded `launchctl` invocations targeting `system/com.hoan.carplayvnvoice` and never call `sbreload`.
+
+---
+
+## `v0.3.0` Additions (HUD, Bundled Neural Voice Prompts, CarBridge YTM Routing)
+
+### CarPlay Voice HUD Overlay
+- **IPC:** Daemon atomically writes `/var/jb/tmp/carplay-vn-voice-hud.json` (temp file + `chmod 0644` + `rename`, max 4096 bytes) and posts `com.hoan.carplayvnvoice.hud`. `CarPlayVNVoiceProbe.dylib` (only when `gIsCarPlayApp == YES` and `hud_enabled == YES`) reads with `O_RDONLY | O_NOFOLLOW` on the main queue.
+- **Window & safety:** `CPVNHudWindow : UIWindow` overrides `_canBecomeKeyWindow` (`NO`), `canBecomeFocused` (`NO`), and `hitTest:withEvent:` (`nil`), never calls `makeKeyAndVisible`, attaches to `CARDashboard.windowScene`, rebuilds cleanly on scene changes, clamps `windowLevel` to `MAX(UIWindowLevelStatusBar + 100, MAX(statusBarWindow, notificationWindow) + 20) <= 2500`, and honors `CARDashboard.statusBarInsets`.
+- **Lifecycle:** Emits `listening` (with ~120 ms throttled mic RMS levels driving 4 waveform bars and live partial transcript), `processing`, `result` (`auto_hide_ms = 2000`), `error` (`auto_hide_ms = 2200`), and `hide`. Older hides are canceled by monotonic `seq`, and active phases carry a 15-second hard safety auto-hide.
+
+### Bundled Vietnamese Neural Voice Prompts
+- 10 compact mono 24 kHz AAC `.m4a` clips generated with `edge-tts` (`vi-VN-HoaiMyNeural`) live under `/var/jb/Library/Application Support/CarPlayVNVoice/voices/`.
+- `voice_prompt_mode` controls playback priority (`bundled_first` default, `system_first`, `bundled_only`, `system_only`, `off`), gated by `tts_confirmation` (default `true`). Playback uses `AVAudioPlayer` + `AVAudioPlayerDelegate` + `dispatch_semaphore_t` capped at `2.8s` before audio session teardown.
+
+### YouTube Music CarBridge Routing & Diagnostics
+- `comgooglemaps://` and `maps://` always dispatch natively via `CARDashboard` first.
+- `youtubemusic://` and `youtube://` respect `ytm_route_mode` (`carbridge` default, `phone_only`, `carplay_native`). In `carbridge` mode, the daemon optionally tries `ytm_carbridge_bundle_id`, launches the full URL on iPhone so jailbroken YouTube Music plays immediately, and (when `ytm_open_carbridge_portal == YES`) posts `com.hoan.carplayvnvoice.carplay_focus` (`.ack`) to focus a non-stock URL handler, CarBridge Portal, or CarBridge-bridged target without launching the stock native CarPlay template.
+- Read-only `dump-carplay` (`com.hoan.carplayvnvoice.carplay_dump` / `.ack`) writes `/var/jb/tmp/carplay-vn-voice-carplay-apps.json` with dashboard bounds, `statusBarInsets`, window levels, `identifierToAppInfoMap` flags, URL handlers, and CarBridge plist keys.

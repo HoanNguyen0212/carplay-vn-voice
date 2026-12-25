@@ -10,7 +10,7 @@ TWEAK_NAME = CarPlayVNVoiceProbe
 
 CarPlayVNVoiceProbe_FILES = CarPlayVNVoiceProbe.m
 CarPlayVNVoiceProbe_CFLAGS = -fobjc-arc -Wall -Wextra
-CarPlayVNVoiceProbe_FRAMEWORKS = Foundation UIKit
+CarPlayVNVoiceProbe_FRAMEWORKS = Foundation UIKit QuartzCore
 CarPlayVNVoiceProbe_LIBRARIES = substrate
 
 include $(THEOS_MAKE_PATH)/tweak.mk

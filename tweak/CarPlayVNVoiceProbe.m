@@ -1,5 +1,6 @@
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
+#import <QuartzCore/QuartzCore.h>
 #import <objc/message.h>
 #import <objc/runtime.h>
 #import <dlfcn.h>
@@ -13,7 +14,7 @@
 #import <stdlib.h>
 #import <string.h>
 
-#define CPVN_VERSION "0.2.3"
+#define CPVN_VERSION "0.3.0"
 #define CPVN_CARPLAY_BTN_STEERING 5
 #define CPVN_CARPLAY_BTN_LONGPRESS 6
 
@@ -24,13 +25,23 @@
 #define CPVN_PREFS_PATH "/var/jb/var/mobile/Library/Preferences/com.hoan.carplayvnvoice.plist"
 #define CPVN_OPENURL_PATH "/var/jb/tmp/carplay-vn-voice-openurl.txt"
 #define CPVN_CARPLAY_OPENURL_PATH "/var/jb/tmp/carplay-vn-voice-carplay-openurl.txt"
+#define CPVN_HUD_PATH "/var/jb/tmp/carplay-vn-voice-hud.json"
+#define CPVN_CARPLAY_FOCUS_PATH "/var/jb/tmp/carplay-vn-voice-carplay-focus.txt"
+#define CPVN_CARPLAY_APPS_DUMP_PATH "/var/jb/tmp/carplay-vn-voice-carplay-apps.json"
 #define CPVN_OPENURL_MAX_BYTES 2048u
+#define CPVN_HUD_MAX_BYTES 4096u
+#define CPVN_FOCUS_MAX_BYTES 512u
 
 #define CPVN_NOTIFY_TRIGGER "com.hoan.carplayvnvoice.trigger"
 #define CPVN_NOTIFY_TRIGGER_TS "com.hoan.carplayvnvoice.trigger.ts"
 #define CPVN_NOTIFY_OPENURL "com.hoan.carplayvnvoice.openurl"
 #define CPVN_NOTIFY_CARPLAY_OPENURL "com.hoan.carplayvnvoice.carplay_openurl"
 #define CPVN_NOTIFY_CARPLAY_OPENURL_ACK "com.hoan.carplayvnvoice.carplay_openurl.ack"
+#define CPVN_NOTIFY_HUD "com.hoan.carplayvnvoice.hud"
+#define CPVN_NOTIFY_CARPLAY_FOCUS "com.hoan.carplayvnvoice.carplay_focus"
+#define CPVN_NOTIFY_CARPLAY_FOCUS_ACK "com.hoan.carplayvnvoice.carplay_focus.ack"
+#define CPVN_NOTIFY_CARPLAY_DUMP "com.hoan.carplayvnvoice.carplay_dump"
+#define CPVN_NOTIFY_CARPLAY_DUMP_ACK "com.hoan.carplayvnvoice.carplay_dump.ack"
 
 typedef struct {
     BOOL enabled;
@@ -38,6 +49,11 @@ typedef struct {
     BOOL interceptLongPress;
     BOOL interceptCarPlayBtn6;
     double debounceSec;
+    BOOL hudEnabled;
+    char ytmRouteMode[24];
+    char ytmCarBridgeBundleID[128];
+    char carBridgePortalBundleID[128];
+    BOOL ytmOpenCarBridgePortal;
 } cpvn_prefs_t;
 
 static pthread_mutex_t gLogMutex = PTHREAD_MUTEX_INITIALIZER;
@@ -51,6 +67,11 @@ static BOOL gIsCarPlayApp = NO;
 static int gOpenURLNotifyToken = NOTIFY_TOKEN_INVALID;
 static int gCarPlayOpenURLNotifyToken = NOTIFY_TOKEN_INVALID;
 static int gCarPlayOpenURLAckToken = NOTIFY_TOKEN_INVALID;
+static int gHudNotifyToken = NOTIFY_TOKEN_INVALID;
+static int gCarPlayFocusNotifyToken = NOTIFY_TOKEN_INVALID;
+static int gCarPlayFocusAckToken = NOTIFY_TOKEN_INVALID;
+static int gCarPlayDumpNotifyToken = NOTIFY_TOKEN_INVALID;
+static int gCarPlayDumpAckToken = NOTIFY_TOKEN_INVALID;
 static int gTriggerTsToken = NOTIFY_TOKEN_INVALID;
 
 static BOOL gPrefsLoaded = NO;
@@ -61,7 +82,12 @@ static cpvn_prefs_t gCachedPrefs = {
     .interceptShortPress = YES,
     .interceptLongPress = YES,
     .interceptCarPlayBtn6 = YES,
-    .debounceSec = 1.5
+    .debounceSec = 1.5,
+    .hudEnabled = YES,
+    .ytmRouteMode = "carbridge",
+    .ytmCarBridgeBundleID = "",
+    .carBridgePortalBundleID = "",
+    .ytmOpenCarBridgePortal = YES
 };
 
 static BOOL gHasTriggered = NO;
@@ -113,13 +139,37 @@ static void cpvn_log(NSString *message) {
     pthread_mutex_unlock(&gLogMutex);
 }
 
+static void cpvn_copy_trimmed_cstr(id raw, char *dst, size_t dstSize) {
+    if (!dst || dstSize == 0) {
+        return;
+    }
+    dst[0] = '\0';
+    if (![raw isKindOfClass:[NSString class]]) {
+        return;
+    }
+    NSString *trimmed = [(NSString *)raw stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if (trimmed.length == 0) {
+        return;
+    }
+    const char *utf8 = trimmed.UTF8String;
+    if (utf8) {
+        strlcpy(dst, utf8, dstSize);
+    }
+}
+
 static cpvn_prefs_t cpvn_default_prefs(void) {
     cpvn_prefs_t p;
+    memset(&p, 0, sizeof(p));
     p.enabled = YES;
     p.interceptShortPress = YES;
     p.interceptLongPress = YES;
     p.interceptCarPlayBtn6 = YES;
     p.debounceSec = 1.5;
+    p.hudEnabled = YES;
+    strlcpy(p.ytmRouteMode, "carbridge", sizeof(p.ytmRouteMode));
+    p.ytmCarBridgeBundleID[0] = '\0';
+    p.carBridgePortalBundleID[0] = '\0';
+    p.ytmOpenCarBridgePortal = YES;
     return p;
 }
 
@@ -167,6 +217,23 @@ static cpvn_prefs_t cpvn_load_prefs(void) {
                 if (d >= 0.1 && d <= 10.0) {
                     p.debounceSec = d;
                 }
+            }
+            id vHud = dict[@"hud_enabled"];
+            if ([vHud respondsToSelector:@selector(boolValue)]) {
+                p.hudEnabled = [vHud boolValue];
+            }
+            id vRoute = dict[@"ytm_route_mode"];
+            if ([vRoute isKindOfClass:[NSString class]]) {
+                NSString *m = [[(NSString *)vRoute stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]] lowercaseString];
+                if ([m isEqualToString:@"carbridge"] || [m isEqualToString:@"phone_only"] || [m isEqualToString:@"carplay_native"]) {
+                    strlcpy(p.ytmRouteMode, m.UTF8String, sizeof(p.ytmRouteMode));
+                }
+            }
+            cpvn_copy_trimmed_cstr(dict[@"ytm_carbridge_bundle_id"], p.ytmCarBridgeBundleID, sizeof(p.ytmCarBridgeBundleID));
+            cpvn_copy_trimmed_cstr(dict[@"carbridge_portal_bundle_id"], p.carBridgePortalBundleID, sizeof(p.carBridgePortalBundleID));
+            id vOpenPortal = dict[@"ytm_open_carbridge_portal"];
+            if ([vOpenPortal respondsToSelector:@selector(boolValue)]) {
+                p.ytmOpenCarBridgePortal = [vOpenPortal boolValue];
             }
         }
         gCachedPrefs = p;
@@ -1311,9 +1378,18 @@ static void cpvn_handle_carplay_openurl_notify(void) {
     uint64_t seq = (uint64_t)seqULL;
 
     const char *urlStart = nl + 1;
-    size_t urlBytes = total - (size_t)(urlStart - buf);
-    NSString *rawURL = [[NSString alloc] initWithBytes:urlStart length:urlBytes encoding:NSUTF8StringEncoding];
-    NSString *trimmed = [rawURL stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    size_t remBytes = total - (size_t)(urlStart - buf);
+    NSString *rest = [[NSString alloc] initWithBytes:urlStart length:remBytes encoding:NSUTF8StringEncoding] ?: @"";
+    NSArray<NSString *> *lines = [rest componentsSeparatedByCharactersInSet:[NSCharacterSet newlineCharacterSet]];
+    NSString *trimmed = (lines.count > 0 ? lines[0] : rest);
+    trimmed = [trimmed stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    NSString *preferredBundleOverride = nil;
+    if (lines.count > 1) {
+        NSString *b = [lines[1] stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        if (b.length > 0 && b.length < 160) {
+            preferredBundleOverride = b;
+        }
+    }
     NSString *allowedScheme = cpvn_allowed_scheme_for_url_string(trimmed);
     if (!allowedScheme) {
         cpvn_carplay_openurl_ack(seq, 3ULL);
@@ -1364,13 +1440,15 @@ static void cpvn_handle_carplay_openurl_notify(void) {
             return;
         }
 
-        NSString *preferredBundle = nil;
-        if ([allowedScheme isEqualToString:@"comgooglemaps"]) {
-            preferredBundle = @"com.google.Maps";
-        } else if ([allowedScheme isEqualToString:@"maps"]) {
-            preferredBundle = @"com.apple.Maps";
-        } else if ([allowedScheme isEqualToString:@"youtubemusic"]) {
-            preferredBundle = @"com.google.ios.youtubemusic";
+        NSString *preferredBundle = preferredBundleOverride;
+        if (!preferredBundle || preferredBundle.length == 0) {
+            if ([allowedScheme isEqualToString:@"comgooglemaps"]) {
+                preferredBundle = @"com.google.Maps";
+            } else if ([allowedScheme isEqualToString:@"maps"]) {
+                preferredBundle = @"com.apple.Maps";
+            } else if ([allowedScheme isEqualToString:@"youtubemusic"]) {
+                preferredBundle = @"com.google.ios.youtubemusic";
+            }
         }
 
         NSString *resolvedBundle = nil;
@@ -1505,6 +1583,1111 @@ static void cpvn_register_carplay_openurl_bridge(void) {
               rc == NOTIFY_STATUS_OK ? 1 : 0, rc, gCarPlayOpenURLAckToken != NOTIFY_TOKEN_INVALID ? 1 : 0]);
 }
 
+/* ---- CarPlay.app dashboard geometry & CarBridge helpers ---- */
+static UIWindowScene *cpvn_carplay_window_scene(id dashboard) {
+    if (dashboard) {
+        SEL wsSel = NSSelectorFromString(@"windowScene");
+        if (wsSel && [dashboard respondsToSelector:wsSel]) {
+            @try {
+                id ws = ((id (*)(id, SEL))objc_msgSend)(dashboard, wsSel);
+                if ([ws isKindOfClass:[UIWindowScene class]]) {
+                    return (UIWindowScene *)ws;
+                }
+            } @catch (NSException *ex) { (void)ex; }
+        }
+        SEL mwSel = NSSelectorFromString(@"mainWindow");
+        if (mwSel && [dashboard respondsToSelector:mwSel]) {
+            @try {
+                id mw = ((id (*)(id, SEL))objc_msgSend)(dashboard, mwSel);
+                if ([mw isKindOfClass:[UIWindow class]] && ((UIWindow *)mw).windowScene) {
+                    return ((UIWindow *)mw).windowScene;
+                }
+            } @catch (NSException *ex) { (void)ex; }
+        }
+    }
+    UIApplication *app = [UIApplication sharedApplication];
+    UIWindowScene *fallback = nil;
+    if (app) {
+        for (UIScene *scene in app.connectedScenes) {
+            if (![scene isKindOfClass:[UIWindowScene class]]) {
+                continue;
+            }
+            UIWindowScene *ws = (UIWindowScene *)scene;
+            NSString *role = ws.session.role ?: @"";
+            if ([[role lowercaseString] containsString:@"carplay"]) {
+                return ws;
+            }
+            if (!fallback) {
+                fallback = ws;
+            }
+        }
+    }
+    return fallback;
+}
+
+static UIEdgeInsets cpvn_dashboard_status_bar_insets(id dashboard) {
+    UIEdgeInsets zero = UIEdgeInsetsZero;
+    if (!dashboard) {
+        return zero;
+    }
+    SEL sel = NSSelectorFromString(@"statusBarInsets");
+    if (!sel || ![dashboard respondsToSelector:sel]) {
+        return zero;
+    }
+    Method m = class_getInstanceMethod(object_getClass(dashboard), sel);
+    if (!m) {
+        return zero;
+    }
+    char *ret = method_copyReturnType(m);
+    if (!ret) {
+        return zero;
+    }
+    BOOL isInsets = (strncmp(ret, "{UIEdgeInsets", 13) == 0);
+    free(ret);
+    if (!isInsets) {
+        return zero;
+    }
+    @try {
+        return ((UIEdgeInsets (*)(id, SEL))objc_msgSend)(dashboard, sel);
+    } @catch (NSException *ex) {
+        (void)ex;
+        return zero;
+    }
+}
+
+static CGFloat cpvn_dashboard_window_level(id dashboard, NSString *selName, BOOL *outFound) {
+    if (outFound) *outFound = NO;
+    if (!dashboard || !selName) {
+        return 0.0;
+    }
+    SEL sel = NSSelectorFromString(selName);
+    if (!sel || ![dashboard respondsToSelector:sel]) {
+        return 0.0;
+    }
+    @try {
+        id win = ((id (*)(id, SEL))objc_msgSend)(dashboard, sel);
+        if ([win isKindOfClass:[UIWindow class]]) {
+            if (outFound) *outFound = YES;
+            return ((UIWindow *)win).windowLevel;
+        }
+    } @catch (NSException *ex) {
+        (void)ex;
+    }
+    return 0.0;
+}
+
+static CGFloat cpvn_compute_hud_window_level(id dashboard, CGFloat *outStatusLvl, CGFloat *outNotifLvl) {
+    BOOL hasStatus = NO;
+    BOOL hasNotif = NO;
+    CGFloat statusLvl = cpvn_dashboard_window_level(dashboard, @"statusBarWindow", &hasStatus);
+    CGFloat notifLvl = cpvn_dashboard_window_level(dashboard, @"notificationWindow", &hasNotif);
+    if (outStatusLvl) *outStatusLvl = hasStatus ? statusLvl : -1.0;
+    if (outNotifLvl) *outNotifLvl = hasNotif ? notifLvl : -1.0;
+    CGFloat base = UIWindowLevelStatusBar + 100.0;
+    CGFloat ref = MAX(hasStatus ? statusLvl : 0.0, hasNotif ? notifLvl : 0.0);
+    CGFloat target = MAX(base, ref + 20.0);
+    if (target > 2500.0) {
+        target = 2500.0;
+    }
+    return target;
+}
+
+static BOOL cpvn_app_info_has_carplay_declaration(id info) {
+    if (!info) {
+        return NO;
+    }
+    SEL declSel = NSSelectorFromString(@"carPlayDeclaration");
+    if (declSel && [info respondsToSelector:declSel]) {
+        @try {
+            id decl = ((id (*)(id, SEL))objc_msgSend)(info, declSel);
+            return decl != nil;
+        } @catch (NSException *ex) {
+            (void)ex;
+        }
+    }
+    return NO;
+}
+
+static BOOL cpvn_app_info_can_display(id envCfg, SEL policySel, id info) {
+    if (!envCfg || !policySel || !info || ![envCfg respondsToSelector:policySel]) {
+        return NO;
+    }
+    @try {
+        id policy = ((id (*)(id, SEL, id))objc_msgSend)(envCfg, policySel, info);
+        BOOL canDisplay = NO;
+        return (policy && cpvn_query_bool_getter(policy, @"canDisplayOnCarScreen", &canDisplay) && canDisplay);
+    } @catch (NSException *ex) {
+        (void)ex;
+        return NO;
+    }
+}
+
+static void cpvn_collect_bundle_keys(id obj, NSMutableSet<NSString *> *outSet, int depth) {
+    if (!obj || depth > 3) {
+        return;
+    }
+    if ([obj isKindOfClass:[NSDictionary class]]) {
+        NSDictionary *d = (NSDictionary *)obj;
+        for (id k in d) {
+            if ([k isKindOfClass:[NSString class]]) {
+                NSString *ks = (NSString *)k;
+                if ([ks rangeOfString:@"."].location != NSNotFound && ks.length >= 6 && ks.length <= 128) {
+                    [outSet addObject:ks];
+                }
+            }
+            id v = d[k];
+            if ([v isKindOfClass:[NSDictionary class]] || [v isKindOfClass:[NSArray class]]) {
+                cpvn_collect_bundle_keys(v, outSet, depth + 1);
+            }
+        }
+    } else if ([obj isKindOfClass:[NSArray class]]) {
+        for (id item in (NSArray *)obj) {
+            if ([item isKindOfClass:[NSString class]]) {
+                NSString *s = (NSString *)item;
+                if ([s rangeOfString:@"."].location != NSNotFound && s.length >= 6 && s.length <= 128 && [s rangeOfString:@" "].location == NSNotFound) {
+                    [outSet addObject:s];
+                }
+            } else if ([item isKindOfClass:[NSDictionary class]]) {
+                cpvn_collect_bundle_keys(item, outSet, depth + 1);
+            }
+        }
+    }
+}
+
+static NSDictionary<NSString *, id> *cpvn_scan_carbridge_plists(NSMutableSet<NSString *> *outBridgedBundles) {
+    NSMutableDictionary<NSString *, id> *result = [NSMutableDictionary dictionary];
+    NSString *prefsDir = @"/var/jb/var/mobile/Library/Preferences";
+    NSArray<NSString *> *items = [[NSFileManager defaultManager] contentsOfDirectoryAtPath:prefsDir error:nil];
+    if (!items) {
+        return result;
+    }
+    for (NSString *name in items) {
+        NSString *lower = [name lowercaseString];
+        if (![lower hasSuffix:@".plist"]) {
+            continue;
+        }
+        if (![lower hasPrefix:@"com.leftyfl1p.carbridge"] && ![lower hasPrefix:@"com.bvn.carbridge"]) {
+            continue;
+        }
+        NSString *full = [prefsDir stringByAppendingPathComponent:name];
+        NSDictionary *dict = [NSDictionary dictionaryWithContentsOfFile:full];
+        if (![dict isKindOfClass:[NSDictionary class]]) {
+            continue;
+        }
+        NSMutableSet<NSString *> *foundBundles = [NSMutableSet set];
+        cpvn_collect_bundle_keys(dict, foundBundles, 0);
+        if (outBridgedBundles) {
+            [outBridgedBundles unionSet:foundBundles];
+        }
+        NSArray<NSString *> *topKeys = [[dict allKeys] sortedArrayUsingSelector:@selector(compare:)];
+        NSArray<NSString *> *bundleKeys = [[foundBundles allObjects] sortedArrayUsingSelector:@selector(compare:)];
+        NSMutableArray<NSString *> *safeTop = [NSMutableArray array];
+        for (id tk in topKeys) {
+            if ([tk isKindOfClass:[NSString class]]) {
+                [safeTop addObject:(NSString *)tk];
+            }
+        }
+        result[full] = @{
+            @"top_level_keys": safeTop,
+            @"bridged_keys": bundleKeys
+        };
+    }
+    return result;
+}
+
+static NSArray<NSString *> *cpvn_url_handler_bundle_ids(NSString *scheme) {
+    NSMutableArray<NSString *> *out = [NSMutableArray array];
+    NSURL *probeURL = [NSURL URLWithString:[NSString stringWithFormat:@"%@://", scheme]];
+    if (!probeURL) {
+        return out;
+    }
+    id workspace = cpvn_shared_instance(@"LSApplicationWorkspace", @"defaultWorkspace");
+    SEL availSel = NSSelectorFromString(@"applicationsAvailableForOpeningURL:");
+    if (!workspace || !availSel || ![workspace respondsToSelector:availSel]) {
+        return out;
+    }
+    @try {
+        NSArray *candidates = ((NSArray *(*)(id, SEL, id))objc_msgSend)(workspace, availSel, probeURL);
+        SEL bidSel = NSSelectorFromString(@"bundleIdentifier");
+        if ([candidates isKindOfClass:[NSArray class]] && bidSel) {
+            for (id proxy in candidates) {
+                if (proxy && [proxy respondsToSelector:bidSel]) {
+                    id bidObj = ((id (*)(id, SEL))objc_msgSend)(proxy, bidSel);
+                    if ([bidObj isKindOfClass:[NSString class]]) {
+                        [out addObject:(NSString *)bidObj];
+                    }
+                }
+            }
+        }
+    } @catch (NSException *ex) { (void)ex; }
+    return out;
+}
+
+/* ---- CarPlay Voice HUD Overlay (passive non-key floating pill) ---- */
+@interface CPVNHudWindow : UIWindow
+@end
+
+@implementation CPVNHudWindow
+- (BOOL)_canBecomeKeyWindow {
+    return NO;
+}
+- (BOOL)canBecomeFocused {
+    return NO;
+}
+- (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
+    (void)point;
+    (void)event;
+    return nil;
+}
+@end
+
+@interface CPVNHudController : NSObject
+@property (nonatomic, strong, nullable) CPVNHudWindow *window;
+@property (nonatomic, weak, nullable) UIWindowScene *attachedScene;
+@property (nonatomic, strong, nullable) UIView *pillView;
+@property (nonatomic, strong, nullable) UIVisualEffectView *blurView;
+@property (nonatomic, strong, nullable) UIView *barsContainer;
+@property (nonatomic, strong, nullable) NSArray<UIView *> *waveBars;
+@property (nonatomic, strong, nullable) UIImageView *statusIconView;
+@property (nonatomic, strong, nullable) UIView *statusDotView;
+@property (nonatomic, strong, nullable) UILabel *titleLabel;
+@property (nonatomic, strong, nullable) UILabel *subtitleLabel;
+@property (nonatomic, assign) uint64_t lastSeq;
+@property (nonatomic, assign) uint64_t timerGen;
+@property (nonatomic, assign) BOOL visible;
++ (instancetype)shared;
+- (void)applyPayload:(NSDictionary *)payload;
+- (void)hideAnimated;
+@end
+
+static UIColor *cpvn_hud_accent_color(NSString *phase) {
+    if ([phase isEqualToString:@"listening"]) {
+        return [UIColor colorWithRed:0.0/255.0 green:212.0/255.0 blue:255.0/255.0 alpha:1.0];
+    }
+    if ([phase isEqualToString:@"processing"]) {
+        return [UIColor colorWithRed:255.0/255.0 green:176.0/255.0 blue:32.0/255.0 alpha:1.0];
+    }
+    if ([phase isEqualToString:@"result"]) {
+        return [UIColor colorWithRed:34.0/255.0 green:197.0/255.0 blue:94.0/255.0 alpha:1.0];
+    }
+    if ([phase isEqualToString:@"error"]) {
+        return [UIColor colorWithRed:249.0/255.0 green:115.0/255.0 blue:22.0/255.0 alpha:1.0];
+    }
+    return [UIColor colorWithRed:0.0/255.0 green:212.0/255.0 blue:255.0/255.0 alpha:1.0];
+}
+
+static NSString *cpvn_hud_symbol_name(NSString *phase) {
+    if ([phase isEqualToString:@"processing"]) return @"ellipsis";
+    if ([phase isEqualToString:@"result"]) return @"checkmark.circle.fill";
+    if ([phase isEqualToString:@"error"]) return @"exclamationmark.triangle.fill";
+    return nil;
+}
+
+@implementation CPVNHudController
+
++ (instancetype)shared {
+    static CPVNHudController *inst = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        inst = [[CPVNHudController alloc] init];
+    });
+    return inst;
+}
+
+- (void)teardownWindow {
+    if (self.window) {
+        self.window.hidden = YES;
+        self.window.rootViewController = nil;
+        self.window = nil;
+    }
+    self.attachedScene = nil;
+    self.pillView = nil;
+    self.blurView = nil;
+    self.barsContainer = nil;
+    self.waveBars = nil;
+    self.statusIconView = nil;
+    self.statusDotView = nil;
+    self.titleLabel = nil;
+    self.subtitleLabel = nil;
+    self.visible = NO;
+}
+
+- (BOOL)ensureWindowForDashboard:(id)dashboard {
+    UIWindowScene *scene = cpvn_carplay_window_scene(dashboard);
+    if (!scene) {
+        return NO;
+    }
+    if (self.window && self.attachedScene != scene) {
+        cpvn_log(@"HUD scene changed; rebuilding window");
+        [self teardownWindow];
+    }
+    CGFloat targetLevel = cpvn_compute_hud_window_level(dashboard, NULL, NULL);
+    if (!self.window) {
+        CGRect bounds = scene.coordinateSpace.bounds;
+        if (CGRectIsEmpty(bounds) && scene.screen) {
+            bounds = scene.screen.bounds;
+        }
+        if (CGRectIsEmpty(bounds)) {
+            return NO;
+        }
+        CPVNHudWindow *win = [[CPVNHudWindow alloc] initWithWindowScene:scene];
+        win.frame = bounds;
+        win.backgroundColor = [UIColor clearColor];
+        win.opaque = NO;
+        win.userInteractionEnabled = NO;
+        win.windowLevel = targetLevel;
+        win.hidden = YES;
+
+        UIViewController *vc = [[UIViewController alloc] init];
+        vc.view.backgroundColor = [UIColor clearColor];
+        vc.view.userInteractionEnabled = NO;
+        win.rootViewController = vc;
+
+        UIView *pill = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 320, 60)];
+        pill.backgroundColor = [UIColor clearColor];
+        pill.layer.cornerRadius = 18.0;
+        pill.layer.borderWidth = 1.5;
+        pill.layer.borderColor = cpvn_hud_accent_color(@"listening").CGColor;
+        pill.layer.shadowColor = [UIColor blackColor].CGColor;
+        pill.layer.shadowOpacity = 0.40f;
+        pill.layer.shadowRadius = 12.0;
+        pill.layer.shadowOffset = CGSizeMake(0.0, 4.0);
+        pill.userInteractionEnabled = NO;
+        pill.alpha = 0.0;
+
+        UIBlurEffect *blur = [UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemChromeMaterialDark];
+        UIVisualEffectView *blurView = [[UIVisualEffectView alloc] initWithEffect:blur];
+        blurView.frame = pill.bounds;
+        blurView.layer.cornerRadius = 18.0;
+        blurView.clipsToBounds = YES;
+        blurView.userInteractionEnabled = NO;
+        [pill addSubview:blurView];
+
+        UIView *barsContainer = [[UIView alloc] initWithFrame:CGRectMake(14.0, 17.0, 26.0, 26.0)];
+        barsContainer.userInteractionEnabled = NO;
+        NSMutableArray<UIView *> *bars = [NSMutableArray arrayWithCapacity:4];
+        for (NSInteger i = 0; i < 4; i++) {
+            UIView *bar = [[UIView alloc] initWithFrame:CGRectMake((CGFloat)i * 6.5, 10.0, 4.0, 6.0)];
+            bar.backgroundColor = cpvn_hud_accent_color(@"listening");
+            bar.layer.cornerRadius = 2.0;
+            [barsContainer addSubview:bar];
+            [bars addObject:bar];
+        }
+        [blurView.contentView addSubview:barsContainer];
+
+        UIImageView *iconView = [[UIImageView alloc] initWithFrame:CGRectMake(14.0, 17.0, 26.0, 26.0)];
+        iconView.contentMode = UIViewContentModeScaleAspectFit;
+        iconView.hidden = YES;
+        [blurView.contentView addSubview:iconView];
+
+        UIView *dotView = [[UIView alloc] initWithFrame:CGRectMake(21.0, 24.0, 12.0, 12.0)];
+        dotView.layer.cornerRadius = 6.0;
+        dotView.hidden = YES;
+        [blurView.contentView addSubview:dotView];
+
+        UILabel *titleLbl = [[UILabel alloc] initWithFrame:CGRectZero];
+        titleLbl.font = [UIFont boldSystemFontOfSize:15.0];
+        titleLbl.textColor = [UIColor whiteColor];
+        titleLbl.numberOfLines = 1;
+        titleLbl.lineBreakMode = NSLineBreakByTruncatingTail;
+        [blurView.contentView addSubview:titleLbl];
+
+        UILabel *subLbl = [[UILabel alloc] initWithFrame:CGRectZero];
+        subLbl.font = [UIFont systemFontOfSize:13.0 weight:UIFontWeightRegular];
+        subLbl.textColor = [UIColor colorWithWhite:0.86 alpha:1.0];
+        subLbl.numberOfLines = 2;
+        subLbl.lineBreakMode = NSLineBreakByTruncatingTail;
+        [blurView.contentView addSubview:subLbl];
+
+        [vc.view addSubview:pill];
+
+        self.window = win;
+        self.attachedScene = scene;
+        self.pillView = pill;
+        self.blurView = blurView;
+        self.barsContainer = barsContainer;
+        self.waveBars = bars;
+        self.statusIconView = iconView;
+        self.statusDotView = dotView;
+        self.titleLabel = titleLbl;
+        self.subtitleLabel = subLbl;
+    } else {
+        self.window.windowLevel = targetLevel;
+        CGRect bounds = scene.coordinateSpace.bounds;
+        if (!CGRectIsEmpty(bounds) && !CGRectEqualToRect(self.window.frame, bounds)) {
+            self.window.frame = bounds;
+        }
+    }
+    return YES;
+}
+
+- (void)layoutForDashboard:(id)dashboard title:(NSString *)title subtitle:(NSString *)subtitle {
+    if (!self.window || !self.pillView || !self.blurView) {
+        return;
+    }
+    CGRect bounds = self.window.bounds;
+    UIEdgeInsets insets = cpvn_dashboard_status_bar_insets(dashboard);
+    if (insets.left < 0 || insets.left > bounds.size.width * 0.4) insets.left = 0;
+    if (insets.right < 0 || insets.right > bounds.size.width * 0.4) insets.right = 0;
+    if (insets.top < 0 || insets.top > bounds.size.height * 0.4) insets.top = 0;
+    if (insets.bottom < 0 || insets.bottom > bounds.size.height * 0.4) insets.bottom = 0;
+    CGRect usable = UIEdgeInsetsInsetRect(bounds, insets);
+    if (usable.size.width < 160.0 || usable.size.height < 100.0) {
+        usable = bounds;
+    }
+
+    CGFloat pillWidth = MIN(MAX(usable.size.width - 28.0, 200.0), 460.0);
+    CGFloat textLeft = 50.0;
+    CGFloat textWidth = MAX(pillWidth - textLeft - 14.0, 120.0);
+
+    self.titleLabel.text = title ?: @"";
+    self.subtitleLabel.text = subtitle ?: @"";
+
+    CGSize titleFit = [self.titleLabel sizeThatFits:CGSizeMake(textWidth, 24.0)];
+    CGFloat titleH = MIN(MAX(ceil(titleFit.height), 19.0), 22.0);
+    CGFloat subH = 0.0;
+    if (subtitle.length > 0) {
+        CGSize subFit = [self.subtitleLabel sizeThatFits:CGSizeMake(textWidth, 40.0)];
+        subH = MIN(MAX(ceil(subFit.height), 16.0), 34.0);
+    }
+
+    CGFloat contentH = titleH + (subH > 0.0 ? (2.0 + subH) : 0.0);
+    CGFloat pillHeight = MIN(MAX(contentH + 18.0, 56.0), 78.0);
+    CGFloat pillX = usable.origin.x + floor((usable.size.width - pillWidth) * 0.5);
+    CGFloat pillY = usable.origin.y + 12.0;
+
+    CGRect targetFrame = CGRectMake(pillX, pillY, pillWidth, pillHeight);
+    self.pillView.transform = CGAffineTransformIdentity;
+    self.pillView.frame = targetFrame;
+    self.blurView.frame = self.pillView.bounds;
+
+    CGFloat midY = floor(pillHeight * 0.5);
+    self.barsContainer.frame = CGRectMake(14.0, midY - 13.0, 26.0, 26.0);
+    self.statusIconView.frame = CGRectMake(14.0, midY - 13.0, 26.0, 26.0);
+    self.statusDotView.frame = CGRectMake(21.0, midY - 6.0, 12.0, 12.0);
+
+    CGFloat textTop = floor((pillHeight - contentH) * 0.5);
+    self.titleLabel.frame = CGRectMake(textLeft, textTop, textWidth, titleH);
+    self.subtitleLabel.frame = CGRectMake(textLeft, textTop + titleH + 2.0, textWidth, subH);
+    self.subtitleLabel.hidden = (subH <= 0.0);
+}
+
+- (void)updateWaveBarsForLevel:(double)level accent:(UIColor *)accent {
+    if (self.waveBars.count != 4) {
+        return;
+    }
+    static const CGFloat kWeights[4] = { 0.65, 1.00, 0.82, 0.55 };
+    double clamped = level;
+    if (!isfinite(clamped) || clamped < 0.0) clamped = 0.0;
+    if (clamped > 1.0) clamped = 1.0;
+    CGFloat jitter = (CGFloat)((arc4random_uniform(20)) / 100.0);
+    [UIView animateWithDuration:0.10
+                          delay:0.0
+                        options:UIViewAnimationOptionBeginFromCurrentState | UIViewAnimationOptionCurveEaseOut
+                     animations:^{
+                         for (NSUInteger i = 0; i < 4; i++) {
+                             CGFloat frac = (CGFloat)clamped * kWeights[i];
+                             if (i % 2 == 0) frac += jitter * 0.4;
+                             if (frac > 1.0) frac = 1.0;
+                             CGFloat barH = 5.0 + frac * 19.0;
+                             UIView *bar = self.waveBars[i];
+                             bar.backgroundColor = accent;
+                             bar.frame = CGRectMake((CGFloat)i * 6.5, (26.0 - barH) * 0.5, 4.0, barH);
+                         }
+                     }
+                     completion:nil];
+}
+
+- (void)hideAnimated {
+    if (!self.window || !self.pillView || !self.visible) {
+        if (self.window) {
+            self.window.hidden = YES;
+        }
+        self.visible = NO;
+        return;
+    }
+    uint64_t hideGen = self.timerGen;
+    self.visible = NO;
+    __weak typeof(self) weakSelf = self;
+    [UIView animateWithDuration:0.22
+                          delay:0.0
+                        options:UIViewAnimationOptionBeginFromCurrentState | UIViewAnimationOptionCurveEaseIn
+                     animations:^{
+                         __strong typeof(weakSelf) s = weakSelf;
+                         if (!s || s.timerGen != hideGen) return;
+                         s.pillView.alpha = 0.0;
+                         s.pillView.transform = CGAffineTransformMakeTranslation(0.0, -8.0);
+                     }
+                     completion:^(BOOL finished) {
+                         (void)finished;
+                         __strong typeof(weakSelf) s = weakSelf;
+                         if (!s || s.timerGen != hideGen) return;
+                         if (!s.visible) {
+                             s.window.hidden = YES;
+                             s.pillView.transform = CGAffineTransformIdentity;
+                         }
+                     }];
+}
+
+- (void)scheduleAutoHideAfterMs:(int)ms forGen:(uint64_t)gen {
+    if (ms <= 0) {
+        return;
+    }
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)ms * (int64_t)NSEC_PER_MSEC),
+                   dispatch_get_main_queue(), ^{
+                       __strong typeof(weakSelf) s = weakSelf;
+                       if (!s || s.timerGen != gen) return;
+                       [s hideAnimated];
+                   });
+}
+
+- (void)applyPayload:(NSDictionary *)payload {
+    if (![payload isKindOfClass:[NSDictionary class]]) {
+        return;
+    }
+    id seqObj = payload[@"seq"];
+    uint64_t incomingSeq = [seqObj respondsToSelector:@selector(unsignedLongLongValue)] ? [seqObj unsignedLongLongValue] : 0ULL;
+    if (incomingSeq == 0ULL) {
+        return;
+    }
+    /* Drop minor out-of-order updates while allowing daemon restarts (large seq jump) */
+    if (self.lastSeq != 0ULL && incomingSeq < self.lastSeq && (self.lastSeq - incomingSeq) < 64ULL) {
+        return;
+    }
+    self.lastSeq = incomingSeq;
+    self.timerGen += 1ULL;
+    uint64_t gen = self.timerGen;
+
+    NSString *phase = [payload[@"phase"] isKindOfClass:[NSString class]] ? [(NSString *)payload[@"phase"] lowercaseString] : @"hide";
+    if ([phase isEqualToString:@"hide"]) {
+        [self hideAnimated];
+        return;
+    }
+
+    cpvn_prefs_t prefs = cpvn_load_prefs();
+    if (!prefs.hudEnabled) {
+        [self hideAnimated];
+        return;
+    }
+
+    id dashboard = cpvn_carplay_dashboard_instance();
+    if (![self ensureWindowForDashboard:dashboard]) {
+        return;
+    }
+
+    NSString *title = [payload[@"title"] isKindOfClass:[NSString class]] ? (NSString *)payload[@"title"] : @"";
+    NSString *subtitle = [payload[@"subtitle"] isKindOfClass:[NSString class]] ? (NSString *)payload[@"subtitle"] : @"";
+    double level = [payload[@"level"] respondsToSelector:@selector(doubleValue)] ? [payload[@"level"] doubleValue] : 0.0;
+    int autoHideMs = [payload[@"auto_hide_ms"] respondsToSelector:@selector(intValue)] ? [payload[@"auto_hide_ms"] intValue] : 0;
+    if (autoHideMs < 0) autoHideMs = 0;
+    if (autoHideMs > 15000) autoHideMs = 15000;
+
+    UIColor *accent = cpvn_hud_accent_color(phase);
+    self.pillView.layer.borderColor = accent.CGColor;
+
+    BOOL isListening = [phase isEqualToString:@"listening"];
+    self.barsContainer.hidden = !isListening;
+    if (isListening) {
+        self.statusIconView.hidden = YES;
+        self.statusDotView.hidden = YES;
+        [self updateWaveBarsForLevel:level accent:accent];
+    } else {
+        NSString *symName = cpvn_hud_symbol_name(phase);
+        UIImage *img = symName ? [UIImage systemImageNamed:symName] : nil;
+        if (img) {
+            self.statusIconView.image = img;
+            self.statusIconView.tintColor = accent;
+            self.statusIconView.hidden = NO;
+            self.statusDotView.hidden = YES;
+        } else {
+            self.statusIconView.hidden = YES;
+            self.statusDotView.backgroundColor = accent;
+            self.statusDotView.hidden = NO;
+        }
+    }
+
+    BOOL wasVisible = self.visible;
+    [self layoutForDashboard:dashboard title:title subtitle:subtitle];
+    self.window.hidden = NO;
+    self.visible = YES;
+
+    if (!wasVisible) {
+        self.pillView.alpha = 0.0;
+        self.pillView.transform = CGAffineTransformMakeTranslation(0.0, -10.0);
+        __weak typeof(self) weakSelf = self;
+        [UIView animateWithDuration:0.18
+                              delay:0.0
+                            options:UIViewAnimationOptionBeginFromCurrentState | UIViewAnimationOptionCurveEaseOut
+                         animations:^{
+                             __strong typeof(weakSelf) s = weakSelf;
+                             if (!s || s.timerGen != gen) return;
+                             s.pillView.alpha = 1.0;
+                             s.pillView.transform = CGAffineTransformIdentity;
+                         }
+                         completion:nil];
+    } else {
+        self.pillView.alpha = 1.0;
+        self.pillView.transform = CGAffineTransformIdentity;
+    }
+
+    if (autoHideMs > 0) {
+        [self scheduleAutoHideAfterMs:autoHideMs forGen:gen];
+    } else {
+        /* Hard 15-second safety auto-hide so HUD never sticks if daemon exits */
+        [self scheduleAutoHideAfterMs:15000 forGen:gen];
+    }
+}
+
+@end
+
+static void cpvn_handle_hud_notify(void) {
+    int fd = open(CPVN_HUD_PATH, O_RDONLY | O_NOFOLLOW);
+    if (fd < 0) {
+        return;
+    }
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0 || (uint64_t)st.st_size > CPVN_HUD_MAX_BYTES) {
+        close(fd);
+        return;
+    }
+    char buf[CPVN_HUD_MAX_BYTES + 1];
+    size_t total = 0;
+    while (total < CPVN_HUD_MAX_BYTES) {
+        ssize_t n = read(fd, buf + total, CPVN_HUD_MAX_BYTES - total);
+        if (n <= 0) {
+            break;
+        }
+        total += (size_t)n;
+    }
+    close(fd);
+    buf[total] = '\0';
+    if (total == 0) {
+        return;
+    }
+    NSData *data = [NSData dataWithBytes:buf length:total];
+    id obj = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+    if ([obj isKindOfClass:[NSDictionary class]]) {
+        [[CPVNHudController shared] applyPayload:(NSDictionary *)obj];
+    }
+}
+
+static void cpvn_register_hud_bridge(void) {
+    if (!gIsCarPlayApp || gHudNotifyToken != NOTIFY_TOKEN_INVALID) {
+        return;
+    }
+    uint32_t rc = notify_register_dispatch(CPVN_NOTIFY_HUD,
+                                           &gHudNotifyToken,
+                                           dispatch_get_main_queue(),
+                                           ^(int token) {
+                                               (void)token;
+                                               @autoreleasepool {
+                                                   cpvn_handle_hud_notify();
+                                               }
+                                           });
+    cpvn_log([NSString stringWithFormat:@"HUD_BRIDGE registered=%d rc=%u", rc == NOTIFY_STATUS_OK ? 1 : 0, rc]);
+}
+
+/* ---- CarPlay.app CarBridge focus bridge (no URL override) ---- */
+static void cpvn_carplay_focus_ack(uint64_t seq, uint64_t code) {
+    if (gCarPlayFocusAckToken == NOTIFY_TOKEN_INVALID) {
+        int tok = NOTIFY_TOKEN_INVALID;
+        if (notify_register_check(CPVN_NOTIFY_CARPLAY_FOCUS_ACK, &tok) == NOTIFY_STATUS_OK) {
+            gCarPlayFocusAckToken = tok;
+        }
+    }
+    if (gCarPlayFocusAckToken != NOTIFY_TOKEN_INVALID) {
+        uint64_t packed = (seq << 2) | (code & 0x3ULL);
+        (void)notify_set_state(gCarPlayFocusAckToken, packed);
+    }
+}
+
+static void cpvn_handle_carplay_focus_notify(void) {
+    int fd = open(CPVN_CARPLAY_FOCUS_PATH, O_RDONLY | O_NOFOLLOW);
+    if (fd < 0) {
+        return;
+    }
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0 || (uint64_t)st.st_size > CPVN_FOCUS_MAX_BYTES) {
+        close(fd);
+        (void)unlink(CPVN_CARPLAY_FOCUS_PATH);
+        return;
+    }
+    char buf[CPVN_FOCUS_MAX_BYTES + 1];
+    size_t total = 0;
+    while (total < CPVN_FOCUS_MAX_BYTES) {
+        ssize_t n = read(fd, buf + total, CPVN_FOCUS_MAX_BYTES - total);
+        if (n <= 0) break;
+        total += (size_t)n;
+    }
+    close(fd);
+    (void)unlink(CPVN_CARPLAY_FOCUS_PATH);
+    buf[total] = '\0';
+
+    char *nl = memchr(buf, '\n', total);
+    if (!nl || nl == buf) {
+        return;
+    }
+    *nl = '\0';
+    char *endPtr = NULL;
+    unsigned long long seqULL = strtoull(buf, &endPtr, 10);
+    if (!endPtr || *endPtr != '\0' || seqULL == 0ULL || seqULL > 0x3FFFFFFFFFFFFFFFULL) {
+        return;
+    }
+    uint64_t seq = (uint64_t)seqULL;
+    NSString *scheme = [[NSString alloc] initWithBytes:(nl + 1) length:(total - (size_t)((nl + 1) - buf)) encoding:NSUTF8StringEncoding] ?: @"youtubemusic";
+    scheme = [[scheme stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]] lowercaseString];
+    if (![scheme isEqualToString:@"youtubemusic"] && ![scheme isEqualToString:@"youtube"]) {
+        cpvn_carplay_focus_ack(seq, 3ULL);
+        return;
+    }
+
+    @try {
+        id dashboard = cpvn_carplay_dashboard_instance();
+        if (!dashboard) {
+            cpvn_carplay_focus_ack(seq, 3ULL);
+            cpvn_log([NSString stringWithFormat:@"CARPLAY_FOCUS seq=%llu scheme=%@ ok=0 reason=no_dashboard", (unsigned long long)seq, scheme]);
+            return;
+        }
+        id appLib = cpvn_carplay_application_library();
+        SEL appInfoSel = NSSelectorFromString(@"applicationInfoForBundleIdentifier:");
+        BOOL hasAppLib = (appLib && appInfoSel && [appLib respondsToSelector:appInfoSel]);
+        NSDictionary *idMap = nil;
+        SEL idMapSel = NSSelectorFromString(@"identifierToAppInfoMap");
+        if (idMapSel && [dashboard respondsToSelector:idMapSel]) {
+            id candidate = ((id (*)(id, SEL))objc_msgSend)(dashboard, idMapSel);
+            if ([candidate isKindOfClass:[NSDictionary class]]) {
+                idMap = (NSDictionary *)candidate;
+            }
+        }
+        SEL envCfgSel = NSSelectorFromString(@"environmentConfiguration");
+        id envCfg = (envCfgSel && [dashboard respondsToSelector:envCfgSel]) ? ((id (*)(id, SEL))objc_msgSend)(dashboard, envCfgSel) : nil;
+        SEL policySel = NSSelectorFromString(@"policyForApplicationInfo:");
+        if (!envCfg || !policySel || ![envCfg respondsToSelector:policySel]) {
+            cpvn_carplay_focus_ack(seq, 3ULL);
+            cpvn_log([NSString stringWithFormat:@"CARPLAY_FOCUS seq=%llu scheme=%@ ok=0 reason=no_policy", (unsigned long long)seq, scheme]);
+            return;
+        }
+
+        cpvn_prefs_t prefs = cpvn_load_prefs();
+        NSSet<NSString *> *stockBundles = [NSSet setWithObjects:@"com.google.ios.youtubemusic", @"com.google.ios.youtube", nil];
+        id resolvedInfo = nil;
+        NSString *resolvedBundle = nil;
+        const char *reasonTag = "none";
+
+        /* 1. Explicit ytm_carbridge_bundle_id */
+        if (prefs.ytmCarBridgeBundleID[0] != '\0') {
+            NSString *b = [NSString stringWithUTF8String:prefs.ytmCarBridgeBundleID];
+            const char *src = NULL;
+            id info = cpvn_carplay_app_info_if_allowed(hasAppLib ? appLib : nil, appInfoSel, idMap, envCfg, policySel, b, &src);
+            if (info) {
+                resolvedInfo = info;
+                resolvedBundle = b;
+                reasonTag = "explicit_ytm_carbridge";
+            }
+        }
+
+        /* 2. Any non-stock bundle ID in identifierToAppInfoMap that handles scheme:// */
+        if (!resolvedInfo && idMap) {
+            NSArray<NSString *> *handlers = cpvn_url_handler_bundle_ids(scheme);
+            for (NSString *bid in handlers) {
+                if ([stockBundles containsObject:bid]) {
+                    continue;
+                }
+                id info = idMap[bid];
+                if (info && cpvn_app_info_can_display(envCfg, policySel, info)) {
+                    resolvedInfo = info;
+                    resolvedBundle = bid;
+                    reasonTag = "non_stock_handler";
+                    break;
+                }
+            }
+        }
+
+        /* 3. Explicit carbridge_portal_bundle_id */
+        if (!resolvedInfo && prefs.carBridgePortalBundleID[0] != '\0') {
+            NSString *b = [NSString stringWithUTF8String:prefs.carBridgePortalBundleID];
+            const char *src = NULL;
+            id info = cpvn_carplay_app_info_if_allowed(hasAppLib ? appLib : nil, appInfoSel, idMap, envCfg, policySel, b, &src);
+            if (info) {
+                resolvedInfo = info;
+                resolvedBundle = b;
+                reasonTag = "explicit_portal";
+            }
+        }
+
+        /* 4. Auto-detected CarBridge Portal in identifierToAppInfoMap */
+        if (!resolvedInfo && idMap) {
+            NSArray<NSString *> *allKeys = [[idMap allKeys] sortedArrayUsingSelector:@selector(compare:)];
+            for (NSString *bid in allKeys) {
+                if (![bid isKindOfClass:[NSString class]]) continue;
+                NSString *lower = [bid lowercaseString];
+                if ([lower containsString:@"carbridge"] || [lower containsString:@"portal"]) {
+                    id info = idMap[bid];
+                    if (info && cpvn_app_info_can_display(envCfg, policySel, info)) {
+                        resolvedInfo = info;
+                        resolvedBundle = bid;
+                        reasonTag = "auto_portal";
+                        break;
+                    }
+                }
+            }
+        }
+
+        /* 5. Check if stock bundle appears bridged as full UI via CarBridge (never launch stock native template) */
+        if (!resolvedInfo && idMap) {
+            NSMutableSet<NSString *> *bridgedBundles = [NSMutableSet set];
+            (void)cpvn_scan_carbridge_plists(bridgedBundles);
+            NSString *stockId = [scheme isEqualToString:@"youtube"] ? @"com.google.ios.youtube" : @"com.google.ios.youtubemusic";
+            id stockInfo = idMap[stockId];
+            if (stockInfo && cpvn_app_info_can_display(envCfg, policySel, stockInfo)) {
+                BOOL hasDecl = cpvn_app_info_has_carplay_declaration(stockInfo);
+                BOOL inPlist = [bridgedBundles containsObject:stockId];
+                if (!hasDecl || inPlist) {
+                    resolvedInfo = stockInfo;
+                    resolvedBundle = stockId;
+                    reasonTag = inPlist ? "stock_bridged_plist" : "stock_no_carplay_decl";
+                }
+            }
+        }
+
+        if (!resolvedInfo) {
+            cpvn_carplay_focus_ack(seq, 2ULL);
+            cpvn_log([NSString stringWithFormat:@"CARPLAY_FOCUS seq=%llu scheme=%@ ok=0 reason=no_carbridge_target_phone_playing", (unsigned long long)seq, scheme]);
+            return;
+        }
+
+        NSDictionary *settings = @{
+            @"CARActivationSettingAnimate": @1,
+            @"CARActivationSettingWaitForCommit": @YES
+        };
+        Class launchInfoCls = NSClassFromString(@"CARApplicationLaunchInfo");
+        SEL launchSel = NSSelectorFromString(@"launchInfoForApplication:withActivationSettings:");
+        Class eventCls = NSClassFromString(@"CAREvent");
+        SEL eventSel = NSSelectorFromString(@"eventWithType:context:");
+        SEL handleSel = NSSelectorFromString(@"handleEvent:");
+        if (!launchInfoCls || !launchSel || ![launchInfoCls respondsToSelector:launchSel] ||
+            !eventCls || !eventSel || ![eventCls respondsToSelector:eventSel] ||
+            !handleSel || ![dashboard respondsToSelector:handleSel]) {
+            cpvn_carplay_focus_ack(seq, 3ULL);
+            cpvn_log([NSString stringWithFormat:@"CARPLAY_FOCUS seq=%llu scheme=%@ bundle=%@ ok=0 reason=no_event_api", (unsigned long long)seq, scheme, resolvedBundle ?: @"none"]);
+            return;
+        }
+        id launchInfo = ((id (*)(Class, SEL, id, id))objc_msgSend)(launchInfoCls, launchSel, resolvedInfo, settings);
+        id event = launchInfo ? ((id (*)(Class, SEL, NSInteger, id))objc_msgSend)(eventCls, eventSel, (NSInteger)4, launchInfo) : nil;
+        if (!event) {
+            cpvn_carplay_focus_ack(seq, 3ULL);
+            cpvn_log([NSString stringWithFormat:@"CARPLAY_FOCUS seq=%llu scheme=%@ bundle=%@ ok=0 reason=event_nil", (unsigned long long)seq, scheme, resolvedBundle ?: @"none"]);
+            return;
+        }
+        SEL sessSel = NSSelectorFromString(@"session");
+        if (sessSel && [envCfg respondsToSelector:sessSel]) {
+            @try {
+                id session = ((id (*)(id, SEL))objc_msgSend)(envCfg, sessSel);
+                SEL takeSel = NSSelectorFromString(@"takeScreenForClient:reason:");
+                if (session && takeSel && [session respondsToSelector:takeSel]) {
+                    ((void (*)(id, SEL, id, id))objc_msgSend)(session, takeSel, @"com.apple.CarPlayApp", @"iOS UI requested");
+                }
+            } @catch (NSException *ex) { (void)ex; }
+        }
+        ((void (*)(id, SEL, id))objc_msgSend)(dashboard, handleSel, event);
+        cpvn_carplay_focus_ack(seq, 1ULL);
+        cpvn_log([NSString stringWithFormat:@"CARPLAY_FOCUS seq=%llu scheme=%@ bundle=%@ ok=1 reason=%s",
+                  (unsigned long long)seq, scheme, resolvedBundle ?: @"none", reasonTag]);
+    } @catch (NSException *ex) {
+        cpvn_carplay_focus_ack(seq, 3ULL);
+        cpvn_log([NSString stringWithFormat:@"CARPLAY_FOCUS seq=%llu scheme=%@ ok=0 reason=exception ex=%@",
+                  (unsigned long long)seq, scheme, ex.name ?: @"?"]);
+    }
+}
+
+static void cpvn_register_carplay_focus_bridge(void) {
+    if (!gIsCarPlayApp || gCarPlayFocusNotifyToken != NOTIFY_TOKEN_INVALID) {
+        return;
+    }
+    if (gCarPlayFocusAckToken == NOTIFY_TOKEN_INVALID) {
+        int tok = NOTIFY_TOKEN_INVALID;
+        if (notify_register_check(CPVN_NOTIFY_CARPLAY_FOCUS_ACK, &tok) == NOTIFY_STATUS_OK) {
+            gCarPlayFocusAckToken = tok;
+        }
+    }
+    uint32_t rc = notify_register_dispatch(CPVN_NOTIFY_CARPLAY_FOCUS,
+                                           &gCarPlayFocusNotifyToken,
+                                           dispatch_get_main_queue(),
+                                           ^(int token) {
+                                               (void)token;
+                                               @autoreleasepool {
+                                                   cpvn_handle_carplay_focus_notify();
+                                               }
+                                           });
+    cpvn_log([NSString stringWithFormat:@"CARPLAY_FOCUS_BRIDGE registered=%d rc=%u ack_ok=%d",
+              rc == NOTIFY_STATUS_OK ? 1 : 0, rc, gCarPlayFocusAckToken != NOTIFY_TOKEN_INVALID ? 1 : 0]);
+}
+
+/* ---- CarPlay.app read-only diagnostic app dump ---- */
+static void cpvn_carplay_dump_ack(uint64_t seq, uint64_t code) {
+    if (gCarPlayDumpAckToken == NOTIFY_TOKEN_INVALID) {
+        int tok = NOTIFY_TOKEN_INVALID;
+        if (notify_register_check(CPVN_NOTIFY_CARPLAY_DUMP_ACK, &tok) == NOTIFY_STATUS_OK) {
+            gCarPlayDumpAckToken = tok;
+        }
+    }
+    if (gCarPlayDumpAckToken != NOTIFY_TOKEN_INVALID) {
+        uint64_t packed = (seq << 2) | (code & 0x3ULL);
+        (void)notify_set_state(gCarPlayDumpAckToken, packed);
+    }
+}
+
+static void cpvn_handle_carplay_dump_notify(int token) {
+    uint64_t seq = 0;
+    (void)notify_get_state(token, &seq);
+    @try {
+        id dashboard = cpvn_carplay_dashboard_instance();
+        UIWindowScene *scene = cpvn_carplay_window_scene(dashboard);
+        CGRect bounds = CGRectZero;
+        if (scene) {
+            bounds = scene.coordinateSpace.bounds;
+            if (CGRectIsEmpty(bounds) && scene.screen) {
+                bounds = scene.screen.bounds;
+            }
+        }
+        UIEdgeInsets insets = cpvn_dashboard_status_bar_insets(dashboard);
+        CGFloat statusLvl = -1.0;
+        CGFloat notifLvl = -1.0;
+        CGFloat hudLvl = cpvn_compute_hud_window_level(dashboard, &statusLvl, &notifLvl);
+
+        NSDictionary *idMap = nil;
+        id envCfg = nil;
+        SEL policySel = NSSelectorFromString(@"policyForApplicationInfo:");
+        if (dashboard) {
+            SEL idMapSel = NSSelectorFromString(@"identifierToAppInfoMap");
+            if (idMapSel && [dashboard respondsToSelector:idMapSel]) {
+                id m = ((id (*)(id, SEL))objc_msgSend)(dashboard, idMapSel);
+                if ([m isKindOfClass:[NSDictionary class]]) idMap = (NSDictionary *)m;
+            }
+            SEL envCfgSel = NSSelectorFromString(@"environmentConfiguration");
+            if (envCfgSel && [dashboard respondsToSelector:envCfgSel]) {
+                envCfg = ((id (*)(id, SEL))objc_msgSend)(dashboard, envCfgSel);
+            }
+        }
+
+        NSMutableArray<NSDictionary *> *apps = [NSMutableArray array];
+        if (idMap) {
+            NSArray<NSString *> *sortedKeys = [[idMap allKeys] sortedArrayUsingSelector:@selector(compare:)];
+            for (NSString *bid in sortedKeys) {
+                if (![bid isKindOfClass:[NSString class]]) continue;
+                id info = idMap[bid];
+                BOOL canDisplay = cpvn_app_info_can_display(envCfg, policySel, info);
+                BOOL hasDecl = cpvn_app_info_has_carplay_declaration(info);
+                NSString *dispName = @"";
+                SEL dnSel = NSSelectorFromString(@"displayName");
+                if (info && dnSel && [info respondsToSelector:dnSel]) {
+                    @try {
+                        id dn = ((id (*)(id, SEL))objc_msgSend)(info, dnSel);
+                        if ([dn isKindOfClass:[NSString class]]) dispName = (NSString *)dn;
+                    } @catch (NSException *ex) { (void)ex; }
+                }
+                [apps addObject:@{
+                    @"bundle_id": bid,
+                    @"display_name": dispName,
+                    @"can_display_on_car_screen": @(canDisplay),
+                    @"has_carplay_declaration": @(hasDecl)
+                }];
+            }
+        }
+
+        NSMutableSet<NSString *> *bridgedBundles = [NSMutableSet set];
+        NSDictionary *cbPlists = cpvn_scan_carbridge_plists(bridgedBundles);
+
+        NSDictionary *report = @{
+            @"version": @CPVN_VERSION,
+            @"dashboard_present": @(dashboard != nil),
+            @"window_scene_present": @(scene != nil),
+            @"screen_bounds": @{
+                @"x": @(bounds.origin.x),
+                @"y": @(bounds.origin.y),
+                @"width": @(bounds.size.width),
+                @"height": @(bounds.size.height)
+            },
+            @"status_bar_insets": @{
+                @"top": @(insets.top),
+                @"left": @(insets.left),
+                @"bottom": @(insets.bottom),
+                @"right": @(insets.right)
+            },
+            @"window_levels": @{
+                @"status_bar": @(statusLvl),
+                @"notification": @(notifLvl),
+                @"hud": @(hudLvl)
+            },
+            @"apps_count": @(apps.count),
+            @"apps": apps,
+            @"url_handlers": @{
+                @"youtubemusic": cpvn_url_handler_bundle_ids(@"youtubemusic"),
+                @"youtube": cpvn_url_handler_bundle_ids(@"youtube"),
+                @"comgooglemaps": cpvn_url_handler_bundle_ids(@"comgooglemaps")
+            },
+            @"carbridge_plists": cbPlists,
+            @"carbridge_bridged_bundles": [[bridgedBundles allObjects] sortedArrayUsingSelector:@selector(compare:)]
+        };
+
+        NSData *json = [NSJSONSerialization dataWithJSONObject:report options:(NSJSONWritingPrettyPrinted | NSJSONWritingSortedKeys) error:nil];
+        if (!json || json.length == 0) {
+            cpvn_carplay_dump_ack(seq, 3ULL);
+            return;
+        }
+        NSString *tmpPath = [NSString stringWithFormat:@"/var/jb/tmp/.carplay-vn-voice-carplay-apps.%d.tmp", (int)getpid()];
+        const char *cTmp = tmpPath.fileSystemRepresentation;
+        const char *cDst = CPVN_CARPLAY_APPS_DUMP_PATH;
+        int fd = open(cTmp, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0644);
+        if (fd < 0) {
+            cpvn_carplay_dump_ack(seq, 3ULL);
+            return;
+        }
+        ssize_t written = write(fd, json.bytes, json.length);
+        close(fd);
+        if (written != (ssize_t)json.length) {
+            (void)unlink(cTmp);
+            cpvn_carplay_dump_ack(seq, 3ULL);
+            return;
+        }
+        (void)chmod(cTmp, 0644);
+        if (rename(cTmp, cDst) != 0) {
+            (void)unlink(cTmp);
+            cpvn_carplay_dump_ack(seq, 3ULL);
+            return;
+        }
+        cpvn_carplay_dump_ack(seq, 1ULL);
+        cpvn_log([NSString stringWithFormat:@"CARPLAY_DUMP seq=%llu apps=%lu plists=%lu ok=1",
+                  (unsigned long long)seq, (unsigned long)apps.count, (unsigned long)cbPlists.count]);
+    } @catch (NSException *ex) {
+        cpvn_carplay_dump_ack(seq, 3ULL);
+        cpvn_log([NSString stringWithFormat:@"CARPLAY_DUMP seq=%llu ok=0 ex=%@", (unsigned long long)seq, ex.name ?: @"?"]);
+    }
+}
+
+static void cpvn_register_carplay_dump_bridge(void) {
+    if (!gIsCarPlayApp || gCarPlayDumpNotifyToken != NOTIFY_TOKEN_INVALID) {
+        return;
+    }
+    if (gCarPlayDumpAckToken == NOTIFY_TOKEN_INVALID) {
+        int tok = NOTIFY_TOKEN_INVALID;
+        if (notify_register_check(CPVN_NOTIFY_CARPLAY_DUMP_ACK, &tok) == NOTIFY_STATUS_OK) {
+            gCarPlayDumpAckToken = tok;
+        }
+    }
+    uint32_t rc = notify_register_dispatch(CPVN_NOTIFY_CARPLAY_DUMP,
+                                           &gCarPlayDumpNotifyToken,
+                                           dispatch_get_main_queue(),
+                                           ^(int token) {
+                                               @autoreleasepool {
+                                                   cpvn_handle_carplay_dump_notify(token);
+                                               }
+                                           });
+    cpvn_log([NSString stringWithFormat:@"CARPLAY_DUMP_BRIDGE registered=%d rc=%u ack_ok=%d",
+              rc == NOTIFY_STATUS_OK ? 1 : 0, rc, gCarPlayDumpAckToken != NOTIFY_TOKEN_INVALID ? 1 : 0]);
+}
+
 static void cpvn_install_tweak(void) {
     /* Dynamic load SiriActivation & CarPlay without link-time dependencies */
     void *siriHandle = dlopen("/System/Library/PrivateFrameworks/SiriActivation.framework/SiriActivation", RTLD_LAZY | RTLD_NOLOAD);
@@ -1560,6 +2743,9 @@ static void cpvn_install_tweak(void) {
     }
     if (gIsCarPlayApp) {
         cpvn_register_carplay_openurl_bridge();
+        cpvn_register_hud_bridge();
+        cpvn_register_carplay_focus_bridge();
+        cpvn_register_carplay_dump_bridge();
     }
 }
 

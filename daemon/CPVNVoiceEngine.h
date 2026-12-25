@@ -8,12 +8,21 @@ FOUNDATION_EXPORT NSString *const CPVNStatePath;
 FOUNDATION_EXPORT NSString *const CPVNLogPath;
 FOUNDATION_EXPORT NSString *const CPVNOpenURLPath;
 FOUNDATION_EXPORT NSString *const CPVNCarPlayOpenURLPath;
+FOUNDATION_EXPORT NSString *const CPVNHudPath;
+FOUNDATION_EXPORT NSString *const CPVNVoicePromptsDir;
+FOUNDATION_EXPORT NSString *const CPVNCarPlayFocusPath;
+FOUNDATION_EXPORT NSString *const CPVNCarPlayAppsDumpPath;
 
 FOUNDATION_EXPORT const char *const CPVNNotifyTrigger;
 FOUNDATION_EXPORT const char *const CPVNNotifyCancel;
 FOUNDATION_EXPORT const char *const CPVNNotifyOpenURL;
 FOUNDATION_EXPORT const char *const CPVNNotifyCarPlayOpenURL;
 FOUNDATION_EXPORT const char *const CPVNNotifyCarPlayOpenURLAck;
+FOUNDATION_EXPORT const char *const CPVNNotifyHud;
+FOUNDATION_EXPORT const char *const CPVNNotifyCarPlayFocus;
+FOUNDATION_EXPORT const char *const CPVNNotifyCarPlayFocusAck;
+FOUNDATION_EXPORT const char *const CPVNNotifyCarPlayDump;
+FOUNDATION_EXPORT const char *const CPVNNotifyCarPlayDumpAck;
 
 typedef struct {
     BOOL enabled;
@@ -25,6 +34,12 @@ typedef struct {
     double silenceTimeoutSec;
     double hardMaxTimeoutSec;
     BOOL ttsConfirmation;
+    BOOL hudEnabled;
+    char voicePromptMode[24];
+    char ytmRouteMode[24];
+    char ytmCarBridgeBundleID[128];
+    char carBridgePortalBundleID[128];
+    BOOL ytmOpenCarBridgePortal;
 } CPVNConfig;
 
 FOUNDATION_EXPORT void CPVNAppendLog(NSString *message);
@@ -41,6 +56,8 @@ FOUNDATION_EXPORT NSDictionary<NSString *, id> *CPVNConfigToDict(const CPVNConfi
 - (NSDictionary<NSString *, id> *)runSilentSpeechTest;
 - (NSDictionary<NSString *, id> *)executeUtterance:(NSString *)utterance dryRun:(BOOL)dryRun;
 - (NSDictionary<NSString *, id> *)dispatchURLString:(NSString *)urlStr;
+- (NSDictionary<NSString *, id> *)sendHudTestPhase:(NSString *)phase title:(NSString *)title subtitle:(NSString *)subtitle autoHideMs:(int)autoHideMs;
+- (NSDictionary<NSString *, id> *)dumpCarPlayApps;
 
 - (void)handleTrigger;
 - (void)handleTriggerAtMono:(double)arrivalMono;

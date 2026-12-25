@@ -36,7 +36,9 @@ static void CPVNPrintUsage(const char *argv0) {
             "  probe                Read-only environment & capability JSON\n"
             "  status               Print config and daemon state JSON\n"
             "  test-stt             Silent SFSpeechRecognizer auth/callback check JSON\n"
-            "  test-openurl <url>   Dispatch allowlisted URL (CarPlay dashboard first)\n"
+            "  test-openurl <url>   Dispatch allowlisted URL (route-mode aware)\n"
+            "  hud-test [phase] [title] [subtitle]  Emit CarPlay HUD test overlay\n"
+            "  dump-carplay         Dump CarPlay dashboard apps & CarBridge diagnostics JSON\n"
             "  dry-run <utterance>  Parse intent & resolve URL without launching\n"
             "  exec <utterance>     Parse and execute intent immediately\n"
             "  trigger              Post %s\n"
@@ -151,6 +153,19 @@ int main(int argc, const char *argv[]) {
             }
             NSString *urlStr = CPVNJoinArgs(argc, argv, 2);
             NSDictionary *res = [engine dispatchURLString:urlStr];
+            CPVNPrintJSON(res);
+            return [res[@"ok"] boolValue] ? 0 : 1;
+        }
+        if (strcmp(cmd, "hud-test") == 0) {
+            NSString *phase = (argc >= 3 && argv[2]) ? ([NSString stringWithUTF8String:argv[2]] ?: @"listening") : @"listening";
+            NSString *title = (argc >= 4 && argv[3]) ? ([NSString stringWithUTF8String:argv[3]] ?: @"Đang nghe...") : @"Đang nghe...";
+            NSString *subtitle = (argc >= 5) ? CPVNJoinArgs(argc, argv, 4) : @"Chỉ đường đến Hồ Gươm";
+            NSDictionary *res = [engine sendHudTestPhase:phase title:title subtitle:subtitle autoHideMs:3000];
+            CPVNPrintJSON(res);
+            return [res[@"ok"] boolValue] ? 0 : 1;
+        }
+        if (strcmp(cmd, "dump-carplay") == 0) {
+            NSDictionary *res = [engine dumpCarPlayApps];
             CPVNPrintJSON(res);
             return [res[@"ok"] boolValue] ? 0 : 1;
         }

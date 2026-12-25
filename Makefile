@@ -17,3 +17,5 @@ after-stage::
 before-package::
 	chmod 0644 "$(THEOS_STAGING_DIR)/Library/LaunchDaemons/com.hoan.carplayvnvoice.plist"
 	chmod 0755 "$(THEOS_STAGING_DIR)/DEBIAN/postinst" "$(THEOS_STAGING_DIR)/DEBIAN/prerm" "$(THEOS_STAGING_DIR)/DEBIAN/postrm"
+	chmod 0755 "$(THEOS_STAGING_DIR)/Library/Application Support/CarPlayVNVoice" "$(THEOS_STAGING_DIR)/Library/Application Support/CarPlayVNVoice/voices"
+	chmod 0644 "$(THEOS_STAGING_DIR)/Library/Application Support/CarPlayVNVoice/voices"/*.m4a
