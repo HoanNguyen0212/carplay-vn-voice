@@ -14,7 +14,7 @@
 #import <stdlib.h>
 #import <string.h>
 
-#define CPVN_VERSION "0.3.0"
+#define CPVN_VERSION "0.3.1"
 #define CPVN_CARPLAY_BTN_STEERING 5
 #define CPVN_CARPLAY_BTN_LONGPRESS 6
 
@@ -34,6 +34,7 @@
 
 #define CPVN_NOTIFY_TRIGGER "com.hoan.carplayvnvoice.trigger"
 #define CPVN_NOTIFY_TRIGGER_TS "com.hoan.carplayvnvoice.trigger.ts"
+#define CPVN_NOTIFY_CARPLAY_INIT_TS "com.hoan.carplayvnvoice.carplay_init_ts"
 #define CPVN_NOTIFY_OPENURL "com.hoan.carplayvnvoice.openurl"
 #define CPVN_NOTIFY_CARPLAY_OPENURL "com.hoan.carplayvnvoice.carplay_openurl"
 #define CPVN_NOTIFY_CARPLAY_OPENURL_ACK "com.hoan.carplayvnvoice.carplay_openurl.ack"
@@ -47,8 +48,10 @@ typedef struct {
     BOOL enabled;
     BOOL interceptShortPress;
     BOOL interceptLongPress;
+    BOOL interceptCarPlayBtn5;
     BOOL interceptCarPlayBtn6;
     double debounceSec;
+    double carPlayStartupGraceSec;
     BOOL hudEnabled;
     char ytmRouteMode[24];
     char ytmCarBridgeBundleID[128];
@@ -73,16 +76,20 @@ static int gCarPlayFocusAckToken = NOTIFY_TOKEN_INVALID;
 static int gCarPlayDumpNotifyToken = NOTIFY_TOKEN_INVALID;
 static int gCarPlayDumpAckToken = NOTIFY_TOKEN_INVALID;
 static int gTriggerTsToken = NOTIFY_TOKEN_INVALID;
+static int gCarPlayInitTsToken = NOTIFY_TOKEN_INVALID;
+static uint64_t gCarPlayInitUptimeMs = 0;
 
 static BOOL gPrefsLoaded = NO;
 static struct timespec gPrefsMtime = { 0, 0 };
 static off_t gPrefsSize = -1;
 static cpvn_prefs_t gCachedPrefs = {
     .enabled = YES,
-    .interceptShortPress = YES,
+    .interceptShortPress = NO,
     .interceptLongPress = YES,
+    .interceptCarPlayBtn5 = NO,
     .interceptCarPlayBtn6 = YES,
     .debounceSec = 1.5,
+    .carPlayStartupGraceSec = 5.0,
     .hudEnabled = YES,
     .ytmRouteMode = "carbridge",
     .ytmCarBridgeBundleID = "",
@@ -161,10 +168,12 @@ static cpvn_prefs_t cpvn_default_prefs(void) {
     cpvn_prefs_t p;
     memset(&p, 0, sizeof(p));
     p.enabled = YES;
-    p.interceptShortPress = YES;
+    p.interceptShortPress = NO;
     p.interceptLongPress = YES;
+    p.interceptCarPlayBtn5 = NO;
     p.interceptCarPlayBtn6 = YES;
     p.debounceSec = 1.5;
+    p.carPlayStartupGraceSec = 5.0;
     p.hudEnabled = YES;
     strlcpy(p.ytmRouteMode, "carbridge", sizeof(p.ytmRouteMode));
     p.ytmCarBridgeBundleID[0] = '\0';
@@ -207,6 +216,10 @@ static cpvn_prefs_t cpvn_load_prefs(void) {
             if ([vLong respondsToSelector:@selector(boolValue)]) {
                 p.interceptLongPress = [vLong boolValue];
             }
+            id vBtn5 = dict[@"intercept_carplay_btn5"];
+            if ([vBtn5 respondsToSelector:@selector(boolValue)]) {
+                p.interceptCarPlayBtn5 = [vBtn5 boolValue];
+            }
             id vBtn6 = dict[@"intercept_carplay_btn6"];
             if ([vBtn6 respondsToSelector:@selector(boolValue)]) {
                 p.interceptCarPlayBtn6 = [vBtn6 boolValue];
@@ -216,6 +229,13 @@ static cpvn_prefs_t cpvn_load_prefs(void) {
                 double d = [vDebounce doubleValue];
                 if (d >= 0.1 && d <= 10.0) {
                     p.debounceSec = d;
+                }
+            }
+            id vGrace = dict[@"carplay_startup_grace_sec"];
+            if ([vGrace respondsToSelector:@selector(doubleValue)]) {
+                double d = [vGrace doubleValue];
+                if (d >= 0.0 && d <= 60.0) {
+                    p.carPlayStartupGraceSec = d;
                 }
             }
             id vHud = dict[@"hud_enabled"];
@@ -261,6 +281,60 @@ static uint64_t cpvn_uptime_ms(void) {
         return 0;
     }
     return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)(ts.tv_nsec / 1000000L);
+}
+
+static void cpvn_record_carplay_init_ts(void) {
+    uint64_t nowMs = cpvn_uptime_ms();
+    pthread_mutex_lock(&gTriggerMutex);
+    if (nowMs > 0) {
+        gCarPlayInitUptimeMs = nowMs;
+    }
+    if (gCarPlayInitTsToken == NOTIFY_TOKEN_INVALID) {
+        int tok = NOTIFY_TOKEN_INVALID;
+        if (notify_register_check(CPVN_NOTIFY_CARPLAY_INIT_TS, &tok) == NOTIFY_STATUS_OK) {
+            gCarPlayInitTsToken = tok;
+        }
+    }
+    if (gCarPlayInitTsToken != NOTIFY_TOKEN_INVALID && nowMs > 0) {
+        (void)notify_set_state(gCarPlayInitTsToken, nowMs);
+    }
+    pthread_mutex_unlock(&gTriggerMutex);
+    cpvn_log([NSString stringWithFormat:@"CARPLAY_INIT_TS uptime_ms=%llu", (unsigned long long)nowMs]);
+}
+
+static BOOL cpvn_in_carplay_startup_grace(double graceSec) {
+    if (graceSec <= 0.0) {
+        return NO;
+    }
+    uint64_t nowMs = cpvn_uptime_ms();
+    if (nowMs == 0) {
+        return NO;
+    }
+    uint64_t graceMs = (uint64_t)(graceSec * 1000.0);
+    uint64_t initMs = 0;
+    pthread_mutex_lock(&gTriggerMutex);
+    if (gIsCarPlayApp) {
+        initMs = gCarPlayInitUptimeMs;
+    }
+    if (gCarPlayInitTsToken == NOTIFY_TOKEN_INVALID) {
+        int tok = NOTIFY_TOKEN_INVALID;
+        if (notify_register_check(CPVN_NOTIFY_CARPLAY_INIT_TS, &tok) == NOTIFY_STATUS_OK) {
+            gCarPlayInitTsToken = tok;
+        }
+    }
+    if (gCarPlayInitTsToken != NOTIFY_TOKEN_INVALID) {
+        uint64_t stMs = 0;
+        if (notify_get_state(gCarPlayInitTsToken, &stMs) == NOTIFY_STATUS_OK && stMs > 0) {
+            if (initMs == 0 || stMs > initMs) {
+                initMs = stMs;
+            }
+        }
+    }
+    pthread_mutex_unlock(&gTriggerMutex);
+    if (initMs == 0 || nowMs < initMs) {
+        return NO;
+    }
+    return (nowMs - initMs) < graceMs;
 }
 
 static BOOL cpvn_post_trigger_debounced(double debounceSec) {
@@ -528,10 +602,12 @@ static BOOL cpvn_matches_carplay_button(long btnId, cpvn_prefs_t prefs, BOOL isL
         return NO;
     }
     if (btnId == CPVN_CARPLAY_BTN_STEERING) {
-        return isLongPress ? prefs.interceptLongPress : prefs.interceptShortPress;
+        return prefs.interceptCarPlayBtn5 &&
+               (isLongPress ? prefs.interceptLongPress : prefs.interceptShortPress);
     }
     if (btnId == CPVN_CARPLAY_BTN_LONGPRESS) {
-        return prefs.interceptCarPlayBtn6 && prefs.interceptLongPress;
+        return prefs.interceptCarPlayBtn6 &&
+               (prefs.interceptLongPress || prefs.interceptShortPress);
     }
     return NO;
 }
@@ -628,10 +704,11 @@ static void hk_SLPBS_didLongPress(id self, SEL _cmd) {
         BOOL carPlay = cpvn_is_carplay_active_here();
         cpvn_prefs_t prefs = cpvn_load_prefs();
         if (carPlay && hasBtn && cpvn_matches_carplay_button(btnId, prefs, YES)) {
-            BOOL posted = cpvn_post_trigger_debounced(prefs.debounceSec);
+            BOOL inGrace = cpvn_in_carplay_startup_grace(prefs.carPlayStartupGraceSec);
+            BOOL posted = inGrace ? NO : cpvn_post_trigger_debounced(prefs.debounceSec);
             suppress = YES;
-            cpvn_log([NSString stringWithFormat:@"INTERCEPT SiriLongPressButtonSource.didRecognizeLongPress carPlay=%@ buttonIdentifier=%ld suppressed=1 trigger_posted=%d",
-                      cpvn_carplay_connected_str(), btnId, posted ? 1 : 0]);
+            cpvn_log([NSString stringWithFormat:@"INTERCEPT SiriLongPressButtonSource.didRecognizeLongPress carPlay=%@ buttonIdentifier=%ld suppressed=1 trigger_posted=%d grace_skip=%d",
+                      cpvn_carplay_connected_str(), btnId, posted ? 1 : 0, inGrace ? 1 : 0]);
         } else {
             cpvn_log([NSString stringWithFormat:@"HIT SiriLongPressButtonSource.didRecognizeLongPress carPlay=%@ buttonIdentifier=%@ suppressed=0",
                       cpvn_carplay_connected_str(), hasBtn ? [NSString stringWithFormat:@"%ld", btnId] : @"?"]);
@@ -650,10 +727,11 @@ static void hk_SLPBS_didSingleUp(id self, SEL _cmd) {
         BOOL carPlay = cpvn_is_carplay_active_here();
         cpvn_prefs_t prefs = cpvn_load_prefs();
         if (carPlay && hasBtn && cpvn_matches_carplay_button(btnId, prefs, NO)) {
-            BOOL posted = cpvn_post_trigger_debounced(prefs.debounceSec);
+            BOOL inGrace = cpvn_in_carplay_startup_grace(prefs.carPlayStartupGraceSec);
+            BOOL posted = inGrace ? NO : cpvn_post_trigger_debounced(prefs.debounceSec);
             suppress = YES;
-            cpvn_log([NSString stringWithFormat:@"INTERCEPT SiriLongPressButtonSource.didRecognizeButtonSinglePressUp carPlay=%@ buttonIdentifier=%ld suppressed=1 trigger_posted=%d",
-                      cpvn_carplay_connected_str(), btnId, posted ? 1 : 0]);
+            cpvn_log([NSString stringWithFormat:@"INTERCEPT SiriLongPressButtonSource.didRecognizeButtonSinglePressUp carPlay=%@ buttonIdentifier=%ld suppressed=1 trigger_posted=%d grace_skip=%d",
+                      cpvn_carplay_connected_str(), btnId, posted ? 1 : 0, inGrace ? 1 : 0]);
         } else {
             cpvn_log([NSString stringWithFormat:@"HIT SiriLongPressButtonSource.didRecognizeButtonSinglePressUp carPlay=%@ buttonIdentifier=%@ suppressed=0",
                       cpvn_carplay_connected_str(), hasBtn ? [NSString stringWithFormat:@"%ld", btnId] : @"?"]);
@@ -796,11 +874,15 @@ static void hk_SAS_btnUp(id self, SEL _cmd, NSInteger identifier, id deviceIdent
         long btnId = (long)identifier;
         BOOL carPlay = cpvn_is_carplay_active_here();
         cpvn_prefs_t prefs = cpvn_load_prefs();
-        if (carPlay && cpvn_matches_carplay_button_any(btnId, prefs)) {
-            BOOL posted = cpvn_post_trigger_debounced(prefs.debounceSec);
+        BOOL matched = (btnId == CPVN_CARPLAY_BTN_STEERING)
+            ? cpvn_matches_carplay_button(btnId, prefs, NO)
+            : cpvn_matches_carplay_button_any(btnId, prefs);
+        if (carPlay && matched) {
+            BOOL inGrace = cpvn_in_carplay_startup_grace(prefs.carPlayStartupGraceSec);
+            BOOL posted = inGrace ? NO : cpvn_post_trigger_debounced(prefs.debounceSec);
             suppress = YES;
-            cpvn_log([NSString stringWithFormat:@"INTERCEPT SiriActivationService.buttonUpFromButtonIdentifier:deviceIdentifier:timestamp:context: carPlay=%@ buttonIdentifier=%ld suppressed=1 trigger_posted=%d",
-                      cpvn_carplay_connected_str(), btnId, posted ? 1 : 0]);
+            cpvn_log([NSString stringWithFormat:@"INTERCEPT SiriActivationService.buttonUpFromButtonIdentifier:deviceIdentifier:timestamp:context: carPlay=%@ buttonIdentifier=%ld suppressed=1 trigger_posted=%d grace_skip=%d",
+                      cpvn_carplay_connected_str(), btnId, posted ? 1 : 0, inGrace ? 1 : 0]);
         } else if (cpvn_is_carplay_btn_id(btnId)) {
             cpvn_log([NSString stringWithFormat:@"HIT SiriActivationService.buttonUpFromButtonIdentifier:deviceIdentifier:timestamp:context: carPlay=%@ buttonIdentifier=%ld suppressed=0",
                       cpvn_carplay_connected_str(), btnId]);
@@ -818,10 +900,11 @@ static void hk_SAS_btnLongPress(id self, SEL _cmd, NSInteger identifier, id cont
         BOOL carPlay = cpvn_is_carplay_active_here();
         cpvn_prefs_t prefs = cpvn_load_prefs();
         if (carPlay && cpvn_matches_carplay_button(btnId, prefs, YES)) {
-            BOOL posted = cpvn_post_trigger_debounced(prefs.debounceSec);
+            BOOL inGrace = cpvn_in_carplay_startup_grace(prefs.carPlayStartupGraceSec);
+            BOOL posted = inGrace ? NO : cpvn_post_trigger_debounced(prefs.debounceSec);
             suppress = YES;
-            cpvn_log([NSString stringWithFormat:@"INTERCEPT SiriActivationService.buttonLongPressFromButtonIdentifier:context: carPlay=%@ buttonIdentifier=%ld suppressed=1 trigger_posted=%d",
-                      cpvn_carplay_connected_str(), btnId, posted ? 1 : 0]);
+            cpvn_log([NSString stringWithFormat:@"INTERCEPT SiriActivationService.buttonLongPressFromButtonIdentifier:context: carPlay=%@ buttonIdentifier=%ld suppressed=1 trigger_posted=%d grace_skip=%d",
+                      cpvn_carplay_connected_str(), btnId, posted ? 1 : 0, inGrace ? 1 : 0]);
         } else if (cpvn_is_carplay_btn_id(btnId)) {
             cpvn_log([NSString stringWithFormat:@"HIT SiriActivationService.buttonLongPressFromButtonIdentifier:context: carPlay=%@ buttonIdentifier=%ld suppressed=0",
                       cpvn_carplay_connected_str(), btnId]);
@@ -839,10 +922,11 @@ static void hk_SAS_btnTap(id self, SEL _cmd, NSInteger identifier) {
         BOOL carPlay = cpvn_is_carplay_active_here();
         cpvn_prefs_t prefs = cpvn_load_prefs();
         if (carPlay && cpvn_matches_carplay_button(btnId, prefs, NO)) {
-            BOOL posted = cpvn_post_trigger_debounced(prefs.debounceSec);
+            BOOL inGrace = cpvn_in_carplay_startup_grace(prefs.carPlayStartupGraceSec);
+            BOOL posted = inGrace ? NO : cpvn_post_trigger_debounced(prefs.debounceSec);
             suppress = YES;
-            cpvn_log([NSString stringWithFormat:@"INTERCEPT SiriActivationService.buttonTapFromButtonIdentifier: carPlay=%@ buttonIdentifier=%ld suppressed=1 trigger_posted=%d",
-                      cpvn_carplay_connected_str(), btnId, posted ? 1 : 0]);
+            cpvn_log([NSString stringWithFormat:@"INTERCEPT SiriActivationService.buttonTapFromButtonIdentifier: carPlay=%@ buttonIdentifier=%ld suppressed=1 trigger_posted=%d grace_skip=%d",
+                      cpvn_carplay_connected_str(), btnId, posted ? 1 : 0, inGrace ? 1 : 0]);
         } else if (cpvn_is_carplay_btn_id(btnId)) {
             cpvn_log([NSString stringWithFormat:@"HIT SiriActivationService.buttonTapFromButtonIdentifier: carPlay=%@ buttonIdentifier=%ld suppressed=0",
                       cpvn_carplay_connected_str(), btnId]);
@@ -860,10 +944,11 @@ static void hk_SAS_actFromBtn(id self, SEL _cmd, NSInteger identifier, id contex
         BOOL carPlay = cpvn_is_carplay_active_here();
         cpvn_prefs_t prefs = cpvn_load_prefs();
         if (carPlay && cpvn_matches_carplay_button_any(btnId, prefs)) {
-            BOOL posted = cpvn_post_trigger_debounced(prefs.debounceSec);
+            BOOL inGrace = cpvn_in_carplay_startup_grace(prefs.carPlayStartupGraceSec);
+            BOOL posted = inGrace ? NO : cpvn_post_trigger_debounced(prefs.debounceSec);
             suppress = YES;
-            cpvn_log([NSString stringWithFormat:@"INTERCEPT SiriActivationService.activationRequestFromButtonIdentifier:context: carPlay=%@ buttonIdentifier=%ld suppressed=1 trigger_posted=%d",
-                      cpvn_carplay_connected_str(), btnId, posted ? 1 : 0]);
+            cpvn_log([NSString stringWithFormat:@"INTERCEPT SiriActivationService.activationRequestFromButtonIdentifier:context: carPlay=%@ buttonIdentifier=%ld suppressed=1 trigger_posted=%d grace_skip=%d",
+                      cpvn_carplay_connected_str(), btnId, posted ? 1 : 0, inGrace ? 1 : 0]);
         } else if (cpvn_is_carplay_btn_id(btnId)) {
             cpvn_log([NSString stringWithFormat:@"HIT SiriActivationService.activationRequestFromButtonIdentifier:context: carPlay=%@ buttonIdentifier=%ld suppressed=0",
                       cpvn_carplay_connected_str(), btnId]);
@@ -882,10 +967,11 @@ static BOOL hk_SAS_handleActReq(id self, SEL _cmd, id request) {
         BOOL carPlay = cpvn_is_carplay_active_here();
         cpvn_prefs_t prefs = cpvn_load_prefs();
         if (carPlay && hasBtn && cpvn_matches_carplay_button_any(btnId, prefs)) {
-            BOOL posted = cpvn_post_trigger_debounced(prefs.debounceSec);
+            BOOL inGrace = cpvn_in_carplay_startup_grace(prefs.carPlayStartupGraceSec);
+            BOOL posted = inGrace ? NO : cpvn_post_trigger_debounced(prefs.debounceSec);
             suppress = YES;
-            cpvn_log([NSString stringWithFormat:@"INTERCEPT SiriActivationService.handleActivationRequest: carPlay=%@ buttonIdentifier=%ld suppressed=1 trigger_posted=%d",
-                      cpvn_carplay_connected_str(), btnId, posted ? 1 : 0]);
+            cpvn_log([NSString stringWithFormat:@"INTERCEPT SiriActivationService.handleActivationRequest: carPlay=%@ buttonIdentifier=%ld suppressed=1 trigger_posted=%d grace_skip=%d",
+                      cpvn_carplay_connected_str(), btnId, posted ? 1 : 0, inGrace ? 1 : 0]);
         } else if (hasBtn && cpvn_is_carplay_btn_id(btnId)) {
             long reqSrc = -1;
             BOOL hasSrc = cpvn_query_int_getter(request, @"requestSource", &reqSrc);
@@ -908,10 +994,11 @@ static BOOL hk_SAS_handleActReqState(id self, SEL _cmd, id request, id systemSta
         BOOL carPlay = cpvn_is_carplay_active_here();
         cpvn_prefs_t prefs = cpvn_load_prefs();
         if (carPlay && hasBtn && cpvn_matches_carplay_button_any(btnId, prefs)) {
-            BOOL posted = cpvn_post_trigger_debounced(prefs.debounceSec);
+            BOOL inGrace = cpvn_in_carplay_startup_grace(prefs.carPlayStartupGraceSec);
+            BOOL posted = inGrace ? NO : cpvn_post_trigger_debounced(prefs.debounceSec);
             suppress = YES;
-            cpvn_log([NSString stringWithFormat:@"INTERCEPT SiriActivationService.handleActivationRequest:systemState: carPlay=%@ buttonIdentifier=%ld suppressed=1 trigger_posted=%d",
-                      cpvn_carplay_connected_str(), btnId, posted ? 1 : 0]);
+            cpvn_log([NSString stringWithFormat:@"INTERCEPT SiriActivationService.handleActivationRequest:systemState: carPlay=%@ buttonIdentifier=%ld suppressed=1 trigger_posted=%d grace_skip=%d",
+                      cpvn_carplay_connected_str(), btnId, posted ? 1 : 0, inGrace ? 1 : 0]);
         } else if (hasBtn && cpvn_is_carplay_btn_id(btnId)) {
             long reqSrc = -1;
             BOOL hasSrc = cpvn_query_int_getter(request, @"requestSource", &reqSrc);
@@ -1722,6 +1809,75 @@ static BOOL cpvn_app_info_can_display(id envCfg, SEL policySel, id info) {
     }
 }
 
+static BOOL cpvn_app_info_is_cb_bridged(id info) {
+    BOOL val = NO;
+    if (info && cpvn_query_bool_getter(info, @"CBBridged", &val)) {
+        return val;
+    }
+    return NO;
+}
+
+static NSString *cpvn_app_info_bundle_id(id info) {
+    if (!info) {
+        return nil;
+    }
+    SEL bidSel = NSSelectorFromString(@"bundleIdentifier");
+    if (bidSel && [info respondsToSelector:bidSel]) {
+        @try {
+            id bid = ((id (*)(id, SEL))objc_msgSend)(info, bidSel);
+            if ([bid isKindOfClass:[NSString class]]) {
+                NSString *s = (NSString *)bid;
+                if (s.length > 0) {
+                    return s;
+                }
+            }
+        } @catch (NSException *ex) {
+            (void)ex;
+        }
+    }
+    return nil;
+}
+
+static NSString *cpvn_app_info_display_name(id info) {
+    if (!info) {
+        return @"";
+    }
+    SEL dnSel = NSSelectorFromString(@"displayName");
+    if (dnSel && [info respondsToSelector:dnSel]) {
+        @try {
+            id dn = ((id (*)(id, SEL))objc_msgSend)(info, dnSel);
+            if ([dn isKindOfClass:[NSString class]]) {
+                return (NSString *)dn;
+            }
+        } @catch (NSException *ex) {
+            (void)ex;
+        }
+    }
+    return @"";
+}
+
+static NSArray *cpvn_all_installed_carplay_apps(id appLib) {
+    if (!appLib) {
+        return nil;
+    }
+    SEL allSel = NSSelectorFromString(@"allInstalledApplications");
+    if (!allSel || ![appLib respondsToSelector:allSel]) {
+        return nil;
+    }
+    @try {
+        id res = ((id (*)(id, SEL))objc_msgSend)(appLib, allSel);
+        if ([res isKindOfClass:[NSArray class]]) {
+            return (NSArray *)res;
+        }
+        if ([res isKindOfClass:[NSSet class]]) {
+            return [(NSSet *)res allObjects];
+        }
+    } @catch (NSException *ex) {
+        (void)ex;
+    }
+    return nil;
+}
+
 static void cpvn_collect_bundle_keys(id obj, NSMutableSet<NSString *> *outSet, int depth) {
     if (!obj || depth > 3) {
         return;
@@ -1756,41 +1912,47 @@ static void cpvn_collect_bundle_keys(id obj, NSMutableSet<NSString *> *outSet, i
 
 static NSDictionary<NSString *, id> *cpvn_scan_carbridge_plists(NSMutableSet<NSString *> *outBridgedBundles) {
     NSMutableDictionary<NSString *, id> *result = [NSMutableDictionary dictionary];
-    NSString *prefsDir = @"/var/jb/var/mobile/Library/Preferences";
-    NSArray<NSString *> *items = [[NSFileManager defaultManager] contentsOfDirectoryAtPath:prefsDir error:nil];
-    if (!items) {
-        return result;
-    }
-    for (NSString *name in items) {
-        NSString *lower = [name lowercaseString];
-        if (![lower hasSuffix:@".plist"]) {
+    NSArray<NSString *> *prefsDirs = @[
+        @"/var/mobile/Library/Preferences",
+        @"/var/jb/var/mobile/Library/Preferences"
+    ];
+    NSFileManager *fm = [NSFileManager defaultManager];
+    for (NSString *prefsDir in prefsDirs) {
+        NSArray<NSString *> *items = [fm contentsOfDirectoryAtPath:prefsDir error:nil];
+        if (!items) {
             continue;
         }
-        if (![lower hasPrefix:@"com.leftyfl1p.carbridge"] && ![lower hasPrefix:@"com.bvn.carbridge"]) {
-            continue;
-        }
-        NSString *full = [prefsDir stringByAppendingPathComponent:name];
-        NSDictionary *dict = [NSDictionary dictionaryWithContentsOfFile:full];
-        if (![dict isKindOfClass:[NSDictionary class]]) {
-            continue;
-        }
-        NSMutableSet<NSString *> *foundBundles = [NSMutableSet set];
-        cpvn_collect_bundle_keys(dict, foundBundles, 0);
-        if (outBridgedBundles) {
-            [outBridgedBundles unionSet:foundBundles];
-        }
-        NSArray<NSString *> *topKeys = [[dict allKeys] sortedArrayUsingSelector:@selector(compare:)];
-        NSArray<NSString *> *bundleKeys = [[foundBundles allObjects] sortedArrayUsingSelector:@selector(compare:)];
-        NSMutableArray<NSString *> *safeTop = [NSMutableArray array];
-        for (id tk in topKeys) {
-            if ([tk isKindOfClass:[NSString class]]) {
-                [safeTop addObject:(NSString *)tk];
+        for (NSString *name in items) {
+            NSString *lower = [name lowercaseString];
+            if (![lower hasSuffix:@".plist"]) {
+                continue;
             }
+            if (![lower hasPrefix:@"com.leftyfl1p.carbridge"] && ![lower hasPrefix:@"com.bvn.carbridge"]) {
+                continue;
+            }
+            NSString *full = [prefsDir stringByAppendingPathComponent:name];
+            NSDictionary *dict = [NSDictionary dictionaryWithContentsOfFile:full];
+            if (![dict isKindOfClass:[NSDictionary class]]) {
+                continue;
+            }
+            NSMutableSet<NSString *> *foundBundles = [NSMutableSet set];
+            cpvn_collect_bundle_keys(dict, foundBundles, 0);
+            if (outBridgedBundles) {
+                [outBridgedBundles unionSet:foundBundles];
+            }
+            NSArray<NSString *> *topKeys = [[dict allKeys] sortedArrayUsingSelector:@selector(compare:)];
+            NSArray<NSString *> *bundleKeys = [[foundBundles allObjects] sortedArrayUsingSelector:@selector(compare:)];
+            NSMutableArray<NSString *> *safeTop = [NSMutableArray array];
+            for (id tk in topKeys) {
+                if ([tk isKindOfClass:[NSString class]]) {
+                    [safeTop addObject:(NSString *)tk];
+                }
+            }
+            result[full] = @{
+                @"top_level_keys": safeTop,
+                @"bridged_keys": bundleKeys
+            };
         }
-        result[full] = @{
-            @"top_level_keys": safeTop,
-            @"bridged_keys": bundleKeys
-        };
     }
     return result;
 }
@@ -2371,6 +2533,10 @@ static void cpvn_handle_carplay_focus_notify(void) {
 
         cpvn_prefs_t prefs = cpvn_load_prefs();
         NSSet<NSString *> *stockBundles = [NSSet setWithObjects:@"com.google.ios.youtubemusic", @"com.google.ios.youtube", nil];
+        NSString *stockId = [scheme isEqualToString:@"youtube"] ? @"com.google.ios.youtube" : @"com.google.ios.youtubemusic";
+        NSString *linkBundleId = [@"com.leftyfl1p.carbridge13.link." stringByAppendingString:stockId];
+        NSString *stockSuffix = [[@"" stringByAppendingFormat:@".%@", stockId] lowercaseString];
+        NSArray *installedApps = cpvn_all_installed_carplay_apps(appLib);
         id resolvedInfo = nil;
         NSString *resolvedBundle = nil;
         const char *reasonTag = "none";
@@ -2378,8 +2544,7 @@ static void cpvn_handle_carplay_focus_notify(void) {
         /* 1. Explicit ytm_carbridge_bundle_id */
         if (prefs.ytmCarBridgeBundleID[0] != '\0') {
             NSString *b = [NSString stringWithUTF8String:prefs.ytmCarBridgeBundleID];
-            const char *src = NULL;
-            id info = cpvn_carplay_app_info_if_allowed(hasAppLib ? appLib : nil, appInfoSel, idMap, envCfg, policySel, b, &src);
+            id info = cpvn_carplay_app_info_if_allowed(hasAppLib ? appLib : nil, appInfoSel, idMap, envCfg, policySel, b, NULL);
             if (info) {
                 resolvedInfo = info;
                 resolvedBundle = b;
@@ -2387,15 +2552,52 @@ static void cpvn_handle_carplay_focus_notify(void) {
             }
         }
 
-        /* 2. Any non-stock bundle ID in identifierToAppInfoMap that handles scheme:// */
-        if (!resolvedInfo && idMap) {
+        /* 2. CarBridge link bundle ID com.leftyfl1p.carbridge13.link.<stockId> */
+        if (!resolvedInfo) {
+            id info = cpvn_carplay_app_info_if_allowed(hasAppLib ? appLib : nil, appInfoSel, idMap, envCfg, policySel, linkBundleId, NULL);
+            if (info) {
+                resolvedInfo = info;
+                resolvedBundle = linkBundleId;
+                reasonTag = "carbridge_link_bundle";
+            }
+        }
+
+        /* 3. Any app in allInstalledApplications matching carbridge+.<stockId> or CBBridged stock app */
+        if (!resolvedInfo && installedApps) {
+            id cbBridgedStockInfo = nil;
+            NSString *cbBridgedStockBundle = nil;
+            for (id info in installedApps) {
+                NSString *bid = cpvn_app_info_bundle_id(info);
+                if (!bid) continue;
+                if (!cpvn_app_info_can_display(envCfg, policySel, info)) continue;
+                NSString *lower = [bid lowercaseString];
+                if ([lower containsString:@"carbridge"] && [lower hasSuffix:stockSuffix]) {
+                    resolvedInfo = info;
+                    resolvedBundle = bid;
+                    reasonTag = "carbridge_installed_match";
+                    break;
+                }
+                if (!cbBridgedStockInfo && [bid isEqualToString:stockId] && cpvn_app_info_is_cb_bridged(info)) {
+                    cbBridgedStockInfo = info;
+                    cbBridgedStockBundle = bid;
+                }
+            }
+            if (!resolvedInfo && cbBridgedStockInfo) {
+                resolvedInfo = cbBridgedStockInfo;
+                resolvedBundle = cbBridgedStockBundle;
+                reasonTag = "carbridge_installed_match";
+            }
+        }
+
+        /* 4. Any non-stock URL handler for scheme:// via appLib/idMap */
+        if (!resolvedInfo) {
             NSArray<NSString *> *handlers = cpvn_url_handler_bundle_ids(scheme);
             for (NSString *bid in handlers) {
                 if ([stockBundles containsObject:bid]) {
                     continue;
                 }
-                id info = idMap[bid];
-                if (info && cpvn_app_info_can_display(envCfg, policySel, info)) {
+                id info = cpvn_carplay_app_info_if_allowed(hasAppLib ? appLib : nil, appInfoSel, idMap, envCfg, policySel, bid, NULL);
+                if (info) {
                     resolvedInfo = info;
                     resolvedBundle = bid;
                     reasonTag = "non_stock_handler";
@@ -2404,11 +2606,10 @@ static void cpvn_handle_carplay_focus_notify(void) {
             }
         }
 
-        /* 3. Explicit carbridge_portal_bundle_id */
+        /* 5. Explicit carbridge_portal_bundle_id */
         if (!resolvedInfo && prefs.carBridgePortalBundleID[0] != '\0') {
             NSString *b = [NSString stringWithUTF8String:prefs.carBridgePortalBundleID];
-            const char *src = NULL;
-            id info = cpvn_carplay_app_info_if_allowed(hasAppLib ? appLib : nil, appInfoSel, idMap, envCfg, policySel, b, &src);
+            id info = cpvn_carplay_app_info_if_allowed(hasAppLib ? appLib : nil, appInfoSel, idMap, envCfg, policySel, b, NULL);
             if (info) {
                 resolvedInfo = info;
                 resolvedBundle = b;
@@ -2416,37 +2617,66 @@ static void cpvn_handle_carplay_focus_notify(void) {
             }
         }
 
-        /* 4. Auto-detected CarBridge Portal in identifierToAppInfoMap */
+        /* 6. Auto-detected CarBridge Portal (direct ID first, then appLib/idMap excluding .link.) */
+        if (!resolvedInfo) {
+            NSString *directPortal = @"com.leftyfl1p.carbridge13";
+            id info = cpvn_carplay_app_info_if_allowed(hasAppLib ? appLib : nil, appInfoSel, idMap, envCfg, policySel, directPortal, NULL);
+            if (info) {
+                resolvedInfo = info;
+                resolvedBundle = directPortal;
+                reasonTag = "auto_portal";
+            }
+        }
+        if (!resolvedInfo && installedApps) {
+            NSString *bestBid = nil;
+            id bestInfo = nil;
+            for (id info in installedApps) {
+                NSString *bid = cpvn_app_info_bundle_id(info);
+                if (!bid) continue;
+                NSString *lower = [bid lowercaseString];
+                if ([lower containsString:@".link."]) continue;
+                if (![lower containsString:@"carbridge"] && ![lower containsString:@"portal"]) continue;
+                if (!cpvn_app_info_can_display(envCfg, policySel, info)) continue;
+                if (!bestBid || [bid compare:bestBid] == NSOrderedAscending) {
+                    bestBid = bid;
+                    bestInfo = info;
+                }
+            }
+            if (bestInfo) {
+                resolvedInfo = bestInfo;
+                resolvedBundle = bestBid;
+                reasonTag = "auto_portal";
+            }
+        }
         if (!resolvedInfo && idMap) {
             NSArray<NSString *> *allKeys = [[idMap allKeys] sortedArrayUsingSelector:@selector(compare:)];
             for (NSString *bid in allKeys) {
                 if (![bid isKindOfClass:[NSString class]]) continue;
                 NSString *lower = [bid lowercaseString];
-                if ([lower containsString:@"carbridge"] || [lower containsString:@"portal"]) {
-                    id info = idMap[bid];
-                    if (info && cpvn_app_info_can_display(envCfg, policySel, info)) {
-                        resolvedInfo = info;
-                        resolvedBundle = bid;
-                        reasonTag = "auto_portal";
-                        break;
-                    }
+                if ([lower containsString:@".link."]) continue;
+                if (![lower containsString:@"carbridge"] && ![lower containsString:@"portal"]) continue;
+                id info = idMap[bid];
+                if (info && cpvn_app_info_can_display(envCfg, policySel, info)) {
+                    resolvedInfo = info;
+                    resolvedBundle = bid;
+                    reasonTag = "auto_portal";
+                    break;
                 }
             }
         }
 
-        /* 5. Check if stock bundle appears bridged as full UI via CarBridge (never launch stock native template) */
-        if (!resolvedInfo && idMap) {
+        /* 7. Stock bundle ONLY if !hasDecl && inPlist (never launch stock native CarPlay template when hasDecl && !CBBridged) */
+        if (!resolvedInfo) {
             NSMutableSet<NSString *> *bridgedBundles = [NSMutableSet set];
             (void)cpvn_scan_carbridge_plists(bridgedBundles);
-            NSString *stockId = [scheme isEqualToString:@"youtube"] ? @"com.google.ios.youtube" : @"com.google.ios.youtubemusic";
-            id stockInfo = idMap[stockId];
-            if (stockInfo && cpvn_app_info_can_display(envCfg, policySel, stockInfo)) {
+            id stockInfo = cpvn_carplay_app_info_if_allowed(hasAppLib ? appLib : nil, appInfoSel, idMap, envCfg, policySel, stockId, NULL);
+            if (stockInfo) {
                 BOOL hasDecl = cpvn_app_info_has_carplay_declaration(stockInfo);
                 BOOL inPlist = [bridgedBundles containsObject:stockId];
-                if (!hasDecl || inPlist) {
+                if (!hasDecl && inPlist) {
                     resolvedInfo = stockInfo;
                     resolvedBundle = stockId;
-                    reasonTag = inPlist ? "stock_bridged_plist" : "stock_no_carplay_decl";
+                    reasonTag = "stock_bridged_plist";
                 }
             }
         }
@@ -2579,21 +2809,43 @@ static void cpvn_handle_carplay_dump_notify(int token) {
                 id info = idMap[bid];
                 BOOL canDisplay = cpvn_app_info_can_display(envCfg, policySel, info);
                 BOOL hasDecl = cpvn_app_info_has_carplay_declaration(info);
-                NSString *dispName = @"";
-                SEL dnSel = NSSelectorFromString(@"displayName");
-                if (info && dnSel && [info respondsToSelector:dnSel]) {
-                    @try {
-                        id dn = ((id (*)(id, SEL))objc_msgSend)(info, dnSel);
-                        if ([dn isKindOfClass:[NSString class]]) dispName = (NSString *)dn;
-                    } @catch (NSException *ex) { (void)ex; }
-                }
+                BOOL cbBridged = cpvn_app_info_is_cb_bridged(info);
+                NSString *dispName = cpvn_app_info_display_name(info);
                 [apps addObject:@{
                     @"bundle_id": bid,
                     @"display_name": dispName,
                     @"can_display_on_car_screen": @(canDisplay),
-                    @"has_carplay_declaration": @(hasDecl)
+                    @"has_carplay_declaration": @(hasDecl),
+                    @"cb_bridged": @(cbBridged),
+                    @"source": @"scene_map"
                 }];
             }
+        }
+
+        id appLib = cpvn_carplay_application_library();
+        NSArray *installedApps = cpvn_all_installed_carplay_apps(appLib);
+        NSMutableArray<NSDictionary *> *appLibEntries = [NSMutableArray array];
+        if (installedApps) {
+            for (id info in installedApps) {
+                NSString *bid = cpvn_app_info_bundle_id(info);
+                if (!bid) continue;
+                BOOL canDisplay = cpvn_app_info_can_display(envCfg, policySel, info);
+                BOOL hasDecl = cpvn_app_info_has_carplay_declaration(info);
+                BOOL cbBridged = cpvn_app_info_is_cb_bridged(info);
+                NSString *dispName = cpvn_app_info_display_name(info);
+                [appLibEntries addObject:@{
+                    @"bundle_id": bid,
+                    @"display_name": dispName,
+                    @"can_display_on_car_screen": @(canDisplay),
+                    @"has_carplay_declaration": @(hasDecl),
+                    @"cb_bridged": @(cbBridged),
+                    @"source": @"app_lib"
+                }];
+            }
+            [appLibEntries sortUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
+                return [a[@"bundle_id"] compare:b[@"bundle_id"]];
+            }];
+            [apps addObjectsFromArray:appLibEntries];
         }
 
         NSMutableSet<NSString *> *bridgedBundles = [NSMutableSet set];
@@ -2621,6 +2873,7 @@ static void cpvn_handle_carplay_dump_notify(int token) {
                 @"hud": @(hudLvl)
             },
             @"apps_count": @(apps.count),
+            @"app_lib_count": @(appLibEntries.count),
             @"apps": apps,
             @"url_handlers": @{
                 @"youtubemusic": cpvn_url_handler_bundle_ids(@"youtubemusic"),
@@ -2658,8 +2911,8 @@ static void cpvn_handle_carplay_dump_notify(int token) {
             return;
         }
         cpvn_carplay_dump_ack(seq, 1ULL);
-        cpvn_log([NSString stringWithFormat:@"CARPLAY_DUMP seq=%llu apps=%lu plists=%lu ok=1",
-                  (unsigned long long)seq, (unsigned long)apps.count, (unsigned long)cbPlists.count]);
+        cpvn_log([NSString stringWithFormat:@"CARPLAY_DUMP seq=%llu apps=%lu app_lib=%lu plists=%lu ok=1",
+                  (unsigned long long)seq, (unsigned long)apps.count, (unsigned long)appLibEntries.count, (unsigned long)cbPlists.count]);
     } @catch (NSException *ex) {
         cpvn_carplay_dump_ack(seq, 3ULL);
         cpvn_log([NSString stringWithFormat:@"CARPLAY_DUMP seq=%llu ok=0 ex=%@", (unsigned long long)seq, ex.name ?: @"?"]);
@@ -2703,12 +2956,14 @@ static void cpvn_install_tweak(void) {
     void *carHandle = dlopen("/System/Library/Frameworks/CarPlay.framework/CarPlay", RTLD_LAZY);
     cpvn_prefs_t prefs = cpvn_load_prefs();
 
-    cpvn_log([NSString stringWithFormat:@"INIT v%s active_intercept=1 enabled=%d short=%d long=%d btn6=%d debounce=%.2f siriActivation=%d carPlayFw=%d carPlay=%@",
+    cpvn_log([NSString stringWithFormat:@"INIT v%s active_intercept=1 enabled=%d short=%d long=%d btn5=%d btn6=%d grace=%.1f debounce=%.2f siriActivation=%d carPlayFw=%d carPlay=%@",
               CPVN_VERSION,
               prefs.enabled ? 1 : 0,
               prefs.interceptShortPress ? 1 : 0,
               prefs.interceptLongPress ? 1 : 0,
+              prefs.interceptCarPlayBtn5 ? 1 : 0,
               prefs.interceptCarPlayBtn6 ? 1 : 0,
+              prefs.carPlayStartupGraceSec,
               prefs.debounceSec,
               siriHandle != NULL ? 1 : 0,
               carHandle != NULL ? 1 : 0,
@@ -2746,6 +3001,7 @@ static void cpvn_install_tweak(void) {
         cpvn_register_hud_bridge();
         cpvn_register_carplay_focus_bridge();
         cpvn_register_carplay_dump_bridge();
+        cpvn_record_carplay_init_ts();
     }
 }
 

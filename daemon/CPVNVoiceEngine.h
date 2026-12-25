@@ -28,8 +28,10 @@ typedef struct {
     BOOL enabled;
     BOOL interceptShortPress;
     BOOL interceptLongPress;
+    BOOL interceptCarPlayBtn5;
     BOOL interceptCarPlayBtn6;
     double debounceSec;
+    double carPlayStartupGraceSec;
     double noSpeechTimeoutSec;
     double silenceTimeoutSec;
     double hardMaxTimeoutSec;

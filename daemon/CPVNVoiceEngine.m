@@ -21,7 +21,7 @@
 #define M_PI 3.14159265358979323846
 #endif
 
-NSString *const CPVNVersionString = @"0.3.0";
+NSString *const CPVNVersionString = @"0.3.1";
 NSString *const CPVNPrefsPath = @"/var/jb/var/mobile/Library/Preferences/com.hoan.carplayvnvoice.plist";
 NSString *const CPVNStatePath = @"/var/jb/tmp/carplay-vn-voice-state.json";
 NSString *const CPVNLogPath = @"/var/jb/tmp/carplay-vn-voice-daemon.log";
@@ -192,10 +192,12 @@ CPVNConfig CPVNDefaultConfig(void) {
     CPVNConfig cfg;
     memset(&cfg, 0, sizeof(cfg));
     cfg.enabled = YES;
-    cfg.interceptShortPress = YES;
+    cfg.interceptShortPress = NO;
     cfg.interceptLongPress = YES;
+    cfg.interceptCarPlayBtn5 = NO;
     cfg.interceptCarPlayBtn6 = YES;
     cfg.debounceSec = 1.5;
+    cfg.carPlayStartupGraceSec = 5.0;
     cfg.noSpeechTimeoutSec = 4.5;
     cfg.silenceTimeoutSec = 1.4;
     cfg.hardMaxTimeoutSec = 8.0;
@@ -214,8 +216,10 @@ NSDictionary<NSString *, id> *CPVNConfigToDict(const CPVNConfig *cfg) {
         @"enabled": @(cfg->enabled),
         @"intercept_short_press": @(cfg->interceptShortPress),
         @"intercept_long_press": @(cfg->interceptLongPress),
+        @"intercept_carplay_btn5": @(cfg->interceptCarPlayBtn5),
         @"intercept_carplay_btn6": @(cfg->interceptCarPlayBtn6),
         @"debounce_sec": @(cfg->debounceSec),
+        @"carplay_startup_grace_sec": @(cfg->carPlayStartupGraceSec),
         @"no_speech_timeout_sec": @(cfg->noSpeechTimeoutSec),
         @"silence_timeout_sec": @(cfg->silenceTimeoutSec),
         @"hard_max_timeout_sec": @(cfg->hardMaxTimeoutSec),
@@ -545,12 +549,19 @@ typedef NS_ENUM(NSInteger, CPVNVoiceState) {
             if ([v respondsToSelector:@selector(boolValue)]) cfg.interceptShortPress = [v boolValue];
             v = dict[@"intercept_long_press"];
             if ([v respondsToSelector:@selector(boolValue)]) cfg.interceptLongPress = [v boolValue];
+            v = dict[@"intercept_carplay_btn5"];
+            if ([v respondsToSelector:@selector(boolValue)]) cfg.interceptCarPlayBtn5 = [v boolValue];
             v = dict[@"intercept_carplay_btn6"];
             if ([v respondsToSelector:@selector(boolValue)]) cfg.interceptCarPlayBtn6 = [v boolValue];
             v = dict[@"debounce_sec"];
             if ([v respondsToSelector:@selector(doubleValue)]) {
                 double d = [v doubleValue];
                 if (d >= 0.1 && d <= 10.0) cfg.debounceSec = d;
+            }
+            v = dict[@"carplay_startup_grace_sec"];
+            if ([v respondsToSelector:@selector(doubleValue)]) {
+                double d = [v doubleValue];
+                if (d >= 0.0 && d <= 60.0) cfg.carPlayStartupGraceSec = d;
             }
             v = dict[@"no_speech_timeout_sec"];
             if ([v respondsToSelector:@selector(doubleValue)]) {
@@ -718,6 +729,8 @@ typedef NS_ENUM(NSInteger, CPVNVoiceState) {
         @"bundled_voices_count": @(bundledVoicesCount),
         @"voice_prompt_mode": [NSString stringWithUTF8String:cfg.voicePromptMode] ?: @"bundled_first",
         @"hud_enabled": @(cfg.hudEnabled),
+        @"intercept_carplay_btn5": @(cfg.interceptCarPlayBtn5),
+        @"carplay_startup_grace_sec": @(cfg.carPlayStartupGraceSec),
         @"ytm_route_mode": [NSString stringWithUTF8String:cfg.ytmRouteMode] ?: @"carbridge",
         @"speech": @{
             @"locale_supported": @(localeSupported),
@@ -1582,11 +1595,15 @@ typedef NS_ENUM(NSInteger, CPVNVoiceState) {
         return NO;
     }
 
-    double waitSec = (maxSec > 0.0) ? maxSec : 2.8;
+    double waitSec = (maxSec > 0.0) ? maxSec : 3.5;
     if (clipDuration > 0.0) {
-        double bounded = clipDuration + 0.40;
-        if (bounded < 0.5) bounded = 0.5;
-        if (bounded < waitSec) waitSec = bounded;
+        double bounded = clipDuration + 1.40;
+        if (bounded < 2.0) bounded = 2.0;
+        if (bounded > 4.5) bounded = 4.5;
+        waitSec = bounded;
+    } else {
+        if (waitSec < 2.0) waitSec = 2.0;
+        if (waitSec > 4.5) waitSec = 4.5;
     }
     long waitRc = dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(waitSec * (double)NSEC_PER_SEC)));
     AVAudioPlayer *toStop = nil;

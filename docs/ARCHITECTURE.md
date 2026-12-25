@@ -100,3 +100,21 @@ The root `Makefile` aggregates `SUBPROJECTS = tweak daemon`, creates `/usr/bin/c
 - `comgooglemaps://` and `maps://` always dispatch natively via `CARDashboard` first.
 - `youtubemusic://` and `youtube://` respect `ytm_route_mode` (`carbridge` default, `phone_only`, `carplay_native`). In `carbridge` mode, the daemon optionally tries `ytm_carbridge_bundle_id`, launches the full URL on iPhone so jailbroken YouTube Music plays immediately, and (when `ytm_open_carbridge_portal == YES`) posts `com.hoan.carplayvnvoice.carplay_focus` (`.ack`) to focus a non-stock URL handler, CarBridge Portal, or CarBridge-bridged target without launching the stock native CarPlay template.
 - Read-only `dump-carplay` (`com.hoan.carplayvnvoice.carplay_dump` / `.ack`) writes `/var/jb/tmp/carplay-vn-voice-carplay-apps.json` with dashboard bounds, `statusBarInsets`, window levels, `identifierToAppInfoMap` flags, URL handlers, and CarBridge plist keys.
+
+---
+
+## `v0.3.1` Fixes (Button 5 Pass-Through, Startup Grace, CarBridge Enumeration, Prompt Timeout)
+
+### Button 5 Pass-Through & CarPlay Startup Grace
+- Live iOS 15.8.8 Mazda CX-5 logs showed real steering-wheel talk presses fire `buttonIdentifier == 6`, whereas CarPlay startup and CarPlay Home presses fire `buttonIdentifier == 5`.
+- Defaults are now `intercept_carplay_btn5 = NO`, `intercept_carplay_btn6 = YES`, `intercept_short_press = NO`, `intercept_long_press = YES`, and `carplay_startup_grace_sec = 5.0` (range `0.0..60.0`).
+- `CarPlay.app` records `CLOCK_UPTIME_RAW` milliseconds in Darwin notify state `com.hoan.carplayvnvoice.carplay_init_ts` at the end of `cpvn_install_tweak()`. Both `CarPlay.app` and `SpringBoard` skip posting voice triggers inside the grace window (`grace_skip=1`).
+- `hk_SAS_btnUp` requires `intercept_carplay_btn5 && intercept_short_press` for `btn == 5`, while keeping `btn == 6` fallback trigger + full Siri suppression.
+
+### CarBridge App Enumeration & Focus Resolution
+- `cpvn_scan_carbridge_plists()` scans both `/var/mobile/Library/Preferences` and `/var/jb/var/mobile/Library/Preferences`.
+- `dump-carplay` enumerates both `CARDashboard.identifierToAppInfoMap` (`source=scene_map`) and `sharedApplicationLibrary.allInstalledApplications` (`source=app_lib`, sorted by `bundle_id`), including `cb_bridged`, `source`, and `app_lib_count`.
+- `CARPLAY_FOCUS` resolves via `appLib` (`applicationInfoForBundleIdentifier:` + `allInstalledApplications`) and `idMap` in strict priority order: `ytm_carbridge_bundle_id` -> `com.leftyfl1p.carbridge13.link.<stockId>` -> `carbridge` suffix or `CBBridged` stock match -> non-stock URL handler -> `carbridge_portal_bundle_id` -> auto-detected CarBridge Portal (`com.leftyfl1p.carbridge13` first, excluding `.link.`) -> stock bundle only when `!hasDecl && inPlist`.
+
+### Voice Clip Playback Timeout
+- `playBundledVoiceKey:maxWaitSec:` now waits `clipDuration + 1.40s` clamped to `[2.0, 4.5]` seconds (previously `clipDuration + 0.40s`, capped at `2.8s`) to accommodate CarAudio output wake-up latency.

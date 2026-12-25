@@ -12,13 +12,13 @@ Dự án này **độc lập hoàn toàn** với:
 - **GMapHUD** (không chia sẻ mã nguồn, không hook vào Google Maps, VietMap Live hay `CarPlayTemplateUIHost`).
 - **Mazda CMU** (không chỉnh sửa bất kỳ thành phần nào trên CMU).
 
-Tweak (`CarPlayVNVoiceProbe.dylib`) chỉ lọc đúng hai process: `com.apple.springboard` và `com.apple.CarPlayApp`, và chỉ chặn khi `enabled == YES` và đang trong CarPlay với `buttonIdentifier` là `5` hoặc `6` (nút Home/Side/Headset Siri `1`–`4` và sử dụng ngoài CarPlay không bị ảnh hưởng).
+Tweak (`CarPlayVNVoiceProbe.dylib`) chỉ lọc đúng hai process: `com.apple.springboard` và `com.apple.CarPlayApp`, và mặc định chỉ chặn khi `enabled == YES` và đang trong CarPlay với nút thoại vô-lăng `buttonIdentifier == 6` (nút Home/CarPlay `5`, nút Home/Side/Headset Siri `1`–`4`, và sử dụng ngoài CarPlay được bỏ qua hoàn toàn; có thể bật lại `intercept_carplay_btn5` nếu cần).
 
-## Kiến trúc v0.3.0 (Unified Rootless Package)
+## Kiến trúc v0.3.1 (Unified Rootless Package)
 
 - **Tweak (`tweak/`):** `/var/jb/Library/MobileSubstrate/DynamicLibraries/CarPlayVNVoiceProbe.dylib` (+ `.plist` filter)
-  - Chặn nút vô-lăng CX-5 (`buttonIdentifier` `5` / `6`) ở `SiriLongPressButtonSource` (CarPlay) và toàn bộ 10 selector `SiriActivationService` (SpringBoard), phát Darwin notification `com.hoan.carplayvnvoice.trigger` có khử trùng lặp liên tiến trình qua `com.hoan.carplayvnvoice.trigger.ts` (`CLOCK_UPTIME_RAW`).
-  - Cầu nối mở URL gốc trên màn hình CarPlay (`com.hoan.carplayvnvoice.carplay_openurl` / `.ack`) qua `CARDashboard` + `[CARApplication sharedApplicationLibrary]` (dự phòng `CARDashboard.identifierToAppInfoMap`) + `CARApplicationLaunchInfo` + `CAREvent`, hỗ trợ `comgooglemaps://`, `maps://`, `youtubemusic://`, `youtube://` (tự dự phòng sang cầu nối SpringBoard `com.hoan.carplayvnvoice.openurl`).
+  - Chặn nút thoại vô-lăng CX-5 (`buttonIdentifier == 6` mặc định; `5` mặc định tắt để không kích hoạt nhầm khi CarPlay khởi động hoặc bấm nút Home) ở `SiriLongPressButtonSource` (CarPlay) và toàn bộ 10 selector `SiriActivationService` (SpringBoard), phát Darwin notification `com.hoan.carplayvnvoice.trigger` có khử trùng lặp liên tiến trình qua `com.hoan.carplayvnvoice.trigger.ts` và cửa sổ chờ khởi động CarPlay `carplay_startup_grace_sec` (`com.hoan.carplayvnvoice.carplay_init_ts`, `CLOCK_UPTIME_RAW`).
+  - Cầu nối mở URL gốc trên màn hình CarPlay (`com.hoan.carplayvnvoice.carplay_openurl` / `.ack`) và focus CarBridge (`com.hoan.carplayvnvoice.carplay_focus` / `.ack`) qua `CARDashboard` + `[CARApplication sharedApplicationLibrary]` (`applicationInfoForBundleIdentifier:` + `allInstalledApplications`, dự phòng `identifierToAppInfoMap`), ưu tiên `com.leftyfl1p.carbridge13.link.<stockId>`, `CBBridged`, và Portal `com.leftyfl1p.carbridge13`; hỗ trợ `comgooglemaps://`, `maps://`, `youtubemusic://`, `youtube://` (tự dự phòng sang cầu nối SpringBoard `com.hoan.carplayvnvoice.openurl`).
 - **Daemon & CLI (`daemon/`):** `/var/jb/usr/libexec/carplay-vn-voiced` (symlink `/var/jb/usr/bin/carplay-vn-voice-ctl`)
   - Chạy dưới quyền `mobile` với `ProcessType`/`POSIXSpawnType = Interactive` và tự nâng giới hạn Jetsam lên `48` MB bằng `memorystatus_control` (`MEMORYSTATUS_CMD_SET_JETSAM_TASK_LIMIT`, entitlement `com.apple.private.memorystatus`).
   - Thu âm `AVAudioEngine` (ưu tiên `CarAudio`, dự phòng `BluetoothHFP`; chỉ bật `DefaultToSpeaker` khi không có CarAudio/HFP), phát âm báo WAV PCM in-memory, gọi `SFSpeechRecognizer` (`vi-VN`), chờ TTS hoàn tất qua `AVSpeechSynthesizerDelegate` trước khi hủy kích hoạt `AVAudioSession`, và **luôn khôi phục** `AVAudioSessionCategoryPlayback` (`MixWithOthers` + `NotifyOthersOnDeactivation`, retry 1 lần khi mã `560030580`).
@@ -30,10 +30,12 @@ Tweak (`CarPlayVNVoiceProbe.dylib`) chỉ lọc đúng hai process: `com.apple.s
 Tùy chọn lưu tại `/var/jb/var/mobile/Library/Preferences/com.hoan.carplayvnvoice.plist` (tự động nạp lại theo `mtime`/`size`):
 
 - `enabled` (bool, mặc định `true`)
-- `intercept_short_press` (bool, mặc định `true`)
+- `intercept_short_press` (bool, mặc định `false`)
 - `intercept_long_press` (bool, mặc định `true`)
+- `intercept_carplay_btn5` (bool, mặc định `false`)
 - `intercept_carplay_btn6` (bool, mặc định `true`)
 - `debounce_sec` (double, mặc định `1.5`)
+- `carplay_startup_grace_sec` (double, mặc định `5.0`, phạm vi `0.0`–`60.0`)
 - `no_speech_timeout_sec` (double, mặc định `4.5`)
 - `silence_timeout_sec` (double, mặc định `1.4`)
 - `hard_max_timeout_sec` (double, mặc định `8.0`)
@@ -64,7 +66,7 @@ FINALPACKAGE=1 THEOS_PACKAGE_SCHEME=rootless THEOS_PACKAGE_COMPRESSION_TYPE=gzip
 sha256sum -c SHA256SUMS
 
 # Cài đặt / nâng cấp trực tiếp từ v0.1.0
-dpkg -i com.hoan.carplayvnvoice_0.3.0_iphoneos-arm64.deb
+dpkg -i com.hoan.carplayvnvoice_0.3.1_iphoneos-arm64.deb
 sbreload
 
 # Kiểm tra môi trường chỉ đọc
