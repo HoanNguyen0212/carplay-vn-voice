@@ -40,7 +40,7 @@ static void CPVNPrintUsage(const char *argv0) {
             "  hud-test [phase] [title] [subtitle]  Emit CarPlay HUD test overlay\n"
             "  dump-carplay         Dump CarPlay dashboard apps & CarBridge diagnostics JSON\n"
             "  dry-run <utterance>  Parse intent & resolve URL without launching\n"
-            "  exec <utterance>     Parse and execute intent immediately\n"
+            "  exec [--dry-run] <utterance>  Parse and execute intent (or dry-run)\n"
             "  trigger              Post %s\n"
             "  cancel               Post %s\n",
             argv0, CPVNVersionString.UTF8String, CPVNNotifyTrigger, CPVNNotifyCancel);
@@ -179,13 +179,22 @@ int main(int argc, const char *argv[]) {
             return CPVNPrintJSON(res);
         }
         if (strcmp(cmd, "exec") == 0) {
-            if (argc < 3) {
+            BOOL isDryRun = NO;
+            int startIdx = 2;
+            if (argc >= 3 && argv[2] && strcmp(argv[2], "--dry-run") == 0) {
+                isDryRun = YES;
+                startIdx = 3;
+            }
+            if (argc <= startIdx) {
                 fprintf(stderr, "{\"error\":\"missing_utterance\"}\n");
                 return 2;
             }
-            NSString *utt = CPVNJoinArgs(argc, argv, 2);
-            NSDictionary *res = [engine executeUtterance:utt dryRun:NO];
+            NSString *utt = CPVNJoinArgs(argc, argv, startIdx);
+            NSDictionary *res = [engine executeUtterance:utt dryRun:isDryRun];
             CPVNPrintJSON(res);
+            if (isDryRun) {
+                return 0;
+            }
             return [res[@"ok"] boolValue] ? 0 : 1;
         }
         if (strcmp(cmd, "trigger") == 0) {

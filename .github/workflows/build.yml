@@ -164,9 +164,9 @@ jobs:
           test -f "$TMP_EXT/var/jb/Library/LaunchDaemons/com.hoan.carplayvnvoice.plist"
           VOICES_DIR="$TMP_EXT/var/jb/Library/Application Support/CarPlayVNVoice/voices"
           test -d "$VOICES_DIR"
-          for clip in nav_start nav_stop music_start media_pause media_play media_next media_prev no_speech unknown_cmd not_found; do
+          for clip in nav_start nav_stop music_start media_pause media_play media_next media_prev no_speech unknown_cmd not_found open_app go_home volume_up volume_down volume_mute volume_unmute volume_set; do
             test -s "$VOICES_DIR/$clip.m4a"
             echo "Verified voice clip: $clip.m4a"
           done
           test ! -e "$TMP_EXT/var/jb/var/jb"
-          echo "Verified unified rootless layout paths, symlink, 10 voice clips, and no double /var/jb prefix!"
+          echo "Verified unified rootless layout paths, symlink, 17 voice clips, and no double /var/jb prefix!"

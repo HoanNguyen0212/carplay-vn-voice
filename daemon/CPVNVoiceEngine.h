@@ -11,6 +11,8 @@ FOUNDATION_EXPORT NSString *const CPVNCarPlayOpenURLPath;
 FOUNDATION_EXPORT NSString *const CPVNHudPath;
 FOUNDATION_EXPORT NSString *const CPVNVoicePromptsDir;
 FOUNDATION_EXPORT NSString *const CPVNCarPlayFocusPath;
+FOUNDATION_EXPORT NSString *const CPVNCarPlayOpenAppPath;
+FOUNDATION_EXPORT NSString *const CPVNCarPlayGoHomePath;
 FOUNDATION_EXPORT NSString *const CPVNCarPlayAppsDumpPath;
 
 FOUNDATION_EXPORT const char *const CPVNNotifyTrigger;
@@ -21,6 +23,10 @@ FOUNDATION_EXPORT const char *const CPVNNotifyCarPlayOpenURLAck;
 FOUNDATION_EXPORT const char *const CPVNNotifyHud;
 FOUNDATION_EXPORT const char *const CPVNNotifyCarPlayFocus;
 FOUNDATION_EXPORT const char *const CPVNNotifyCarPlayFocusAck;
+FOUNDATION_EXPORT const char *const CPVNNotifyCarPlayOpenApp;
+FOUNDATION_EXPORT const char *const CPVNNotifyCarPlayOpenAppAck;
+FOUNDATION_EXPORT const char *const CPVNNotifyCarPlayGoHome;
+FOUNDATION_EXPORT const char *const CPVNNotifyCarPlayGoHomeAck;
 FOUNDATION_EXPORT const char *const CPVNNotifyCarPlayDump;
 FOUNDATION_EXPORT const char *const CPVNNotifyCarPlayDumpAck;
 
@@ -42,6 +48,7 @@ typedef struct {
     char ytmCarBridgeBundleID[128];
     char carBridgePortalBundleID[128];
     BOOL ytmOpenCarBridgePortal;
+    double volumeStep;
 } CPVNConfig;
 
 FOUNDATION_EXPORT void CPVNAppendLog(NSString *message);

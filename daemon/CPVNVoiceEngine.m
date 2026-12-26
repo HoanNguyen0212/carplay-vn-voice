@@ -21,7 +21,7 @@
 #define M_PI 3.14159265358979323846
 #endif
 
-NSString *const CPVNVersionString = @"0.3.2";
+NSString *const CPVNVersionString = @"0.4.0";
 NSString *const CPVNPrefsPath = @"/var/jb/var/mobile/Library/Preferences/com.hoan.carplayvnvoice.plist";
 NSString *const CPVNStatePath = @"/var/jb/tmp/carplay-vn-voice-state.json";
 NSString *const CPVNLogPath = @"/var/jb/tmp/carplay-vn-voice-daemon.log";
@@ -31,6 +31,8 @@ NSString *const CPVNCarPlayOpenURLPath = @"/var/jb/tmp/carplay-vn-voice-carplay-
 NSString *const CPVNHudPath = @"/var/jb/tmp/carplay-vn-voice-hud.json";
 NSString *const CPVNVoicePromptsDir = @"/var/jb/Library/Application Support/CarPlayVNVoice/voices";
 NSString *const CPVNCarPlayFocusPath = @"/var/jb/tmp/carplay-vn-voice-carplay-focus.txt";
+NSString *const CPVNCarPlayOpenAppPath = @"/var/jb/tmp/carplay-vn-voice-carplay-openapp.txt";
+NSString *const CPVNCarPlayGoHomePath = @"/var/jb/tmp/carplay-vn-voice-carplay-gohome.txt";
 NSString *const CPVNCarPlayAppsDumpPath = @"/var/jb/tmp/carplay-vn-voice-carplay-apps.json";
 
 const char *const CPVNNotifyTrigger = "com.hoan.carplayvnvoice.trigger";
@@ -41,6 +43,10 @@ const char *const CPVNNotifyCarPlayOpenURLAck = "com.hoan.carplayvnvoice.carplay
 const char *const CPVNNotifyHud = "com.hoan.carplayvnvoice.hud";
 const char *const CPVNNotifyCarPlayFocus = "com.hoan.carplayvnvoice.carplay_focus";
 const char *const CPVNNotifyCarPlayFocusAck = "com.hoan.carplayvnvoice.carplay_focus.ack";
+const char *const CPVNNotifyCarPlayOpenApp = "com.hoan.carplayvnvoice.carplay_openapp";
+const char *const CPVNNotifyCarPlayOpenAppAck = "com.hoan.carplayvnvoice.carplay_openapp.ack";
+const char *const CPVNNotifyCarPlayGoHome = "com.hoan.carplayvnvoice.carplay_gohome";
+const char *const CPVNNotifyCarPlayGoHomeAck = "com.hoan.carplayvnvoice.carplay_gohome.ack";
 const char *const CPVNNotifyCarPlayDump = "com.hoan.carplayvnvoice.carplay_dump";
 const char *const CPVNNotifyCarPlayDumpAck = "com.hoan.carplayvnvoice.carplay_dump.ack";
 
@@ -208,6 +214,7 @@ CPVNConfig CPVNDefaultConfig(void) {
     cfg.ytmCarBridgeBundleID[0] = '\0';
     cfg.carBridgePortalBundleID[0] = '\0';
     cfg.ytmOpenCarBridgePortal = YES;
+    cfg.volumeStep = 0.15;
     return cfg;
 }
 
@@ -229,7 +236,8 @@ NSDictionary<NSString *, id> *CPVNConfigToDict(const CPVNConfig *cfg) {
         @"ytm_route_mode": [NSString stringWithUTF8String:cfg->ytmRouteMode] ?: @"carbridge",
         @"ytm_carbridge_bundle_id": [NSString stringWithUTF8String:cfg->ytmCarBridgeBundleID] ?: @"",
         @"carbridge_portal_bundle_id": [NSString stringWithUTF8String:cfg->carBridgePortalBundleID] ?: @"",
-        @"ytm_open_carbridge_portal": @(cfg->ytmOpenCarBridgePortal)
+        @"ytm_open_carbridge_portal": @(cfg->ytmOpenCarBridgePortal),
+        @"volume_step": @(cfg->volumeStep)
     };
 }
 
@@ -454,8 +462,11 @@ typedef NS_ENUM(NSInteger, CPVNVoiceState) {
 @property (nonatomic, assign) double lastHudLevelEmitMono;
 @property (nonatomic, assign) int carPlayOpenURLAckToken;
 @property (nonatomic, assign) int carPlayFocusAckToken;
+@property (nonatomic, assign) int carPlayOpenAppAckToken;
+@property (nonatomic, assign) int carPlayGoHomeAckToken;
 @property (nonatomic, assign) int carPlayDumpNotifyToken;
 @property (nonatomic, assign) int carPlayDumpAckToken;
+@property (nonatomic, assign) float lastNonZeroVolume;
 
 @property (nonatomic, strong, nullable) SFSpeechRecognizer *speechRecognizer;
 @property (nonatomic, strong, nullable) SFSpeechAudioBufferRecognitionRequest *recognitionRequest;
@@ -477,6 +488,9 @@ typedef NS_ENUM(NSInteger, CPVNVoiceState) {
 @property (nonatomic, assign) struct timespec prefsMtime;
 @property (nonatomic, assign) off_t prefsSize;
 @property (nonatomic, assign) CPVNConfig cachedPrefs;
+@property (nonatomic, strong) NSDictionary<NSString *, NSString *> *sttReplacements;
+@property (nonatomic, strong) NSDictionary<NSString *, NSString *> *placeAliases;
+@property (nonatomic, strong) NSDictionary<NSString *, NSString *> *appAliases;
 @property (nonatomic, assign) pthread_mutex_t prefsMutex;
 @end
 
@@ -495,8 +509,14 @@ typedef NS_ENUM(NSInteger, CPVNVoiceState) {
         if (_hudSeq == 0) _hudSeq = 1;
         _carPlayOpenURLAckToken = NOTIFY_TOKEN_INVALID;
         _carPlayFocusAckToken = NOTIFY_TOKEN_INVALID;
+        _carPlayOpenAppAckToken = NOTIFY_TOKEN_INVALID;
+        _carPlayGoHomeAckToken = NOTIFY_TOKEN_INVALID;
         _carPlayDumpNotifyToken = NOTIFY_TOKEN_INVALID;
         _carPlayDumpAckToken = NOTIFY_TOKEN_INVALID;
+        _lastNonZeroVolume = 0.5f;
+        _sttReplacements = @{};
+        _placeAliases = @{};
+        _appAliases = @{};
         pthread_mutex_init(&_prefsMutex, NULL);
     }
     return self;
@@ -511,6 +531,14 @@ typedef NS_ENUM(NSInteger, CPVNVoiceState) {
         notify_cancel(_carPlayFocusAckToken);
         _carPlayFocusAckToken = NOTIFY_TOKEN_INVALID;
     }
+    if (_carPlayOpenAppAckToken != NOTIFY_TOKEN_INVALID) {
+        notify_cancel(_carPlayOpenAppAckToken);
+        _carPlayOpenAppAckToken = NOTIFY_TOKEN_INVALID;
+    }
+    if (_carPlayGoHomeAckToken != NOTIFY_TOKEN_INVALID) {
+        notify_cancel(_carPlayGoHomeAckToken);
+        _carPlayGoHomeAckToken = NOTIFY_TOKEN_INVALID;
+    }
     if (_carPlayDumpNotifyToken != NOTIFY_TOKEN_INVALID) {
         notify_cancel(_carPlayDumpNotifyToken);
         _carPlayDumpNotifyToken = NOTIFY_TOKEN_INVALID;
@@ -522,17 +550,60 @@ typedef NS_ENUM(NSInteger, CPVNVoiceState) {
     pthread_mutex_destroy(&_prefsMutex);
 }
 
-- (CPVNConfig)loadConfig {
+static NSDictionary<NSString *, NSString *> *CPVNSanitizeStringDict(id raw, BOOL foldKeys) {
+    if (![raw isKindOfClass:[NSDictionary class]]) {
+        return @{};
+    }
+    NSDictionary *src = (NSDictionary *)raw;
+    NSMutableDictionary<NSString *, NSString *> *out = [NSMutableDictionary dictionary];
+    NSCharacterSet *ws = [NSCharacterSet whitespaceAndNewlineCharacterSet];
+    for (id k in src) {
+        if (![k isKindOfClass:[NSString class]]) continue;
+        id v = src[k];
+        if (![v isKindOfClass:[NSString class]]) continue;
+        NSString *key = [(NSString *)k stringByTrimmingCharactersInSet:ws];
+        NSString *val = [(NSString *)v stringByTrimmingCharactersInSet:ws];
+        if (key.length == 0 || val.length == 0) continue;
+        if (foldKeys) {
+            NSString *f = [key stringByFoldingWithOptions:(NSCaseInsensitiveSearch | NSDiacriticInsensitiveSearch)
+                                                   locale:[NSLocale localeWithLocaleIdentifier:@"vi_VN"]];
+            f = [f stringByReplacingOccurrencesOfString:@"đ" withString:@"d"];
+            f = [f stringByReplacingOccurrencesOfString:@"Đ" withString:@"d"];
+            key = [f lowercaseString] ?: [key lowercaseString];
+            /* Collapse internal whitespace */
+            NSArray<NSString *> *parts = [key componentsSeparatedByCharactersInSet:ws];
+            NSMutableArray<NSString *> *clean = [NSMutableArray array];
+            for (NSString *p in parts) {
+                if (p.length > 0) [clean addObject:p];
+            }
+            key = [clean componentsJoinedByString:@" "];
+        }
+        if (key.length > 0) {
+            out[key] = val;
+        }
+    }
+    return [out copy];
+}
+
+- (CPVNConfig)loadConfigWithSTT:(NSDictionary<NSString *, NSString *> *_Nullable *_Nullable)outSTT
+                        places:(NSDictionary<NSString *, NSString *> *_Nullable *_Nullable)outPlaces
+                          apps:(NSDictionary<NSString *, NSString *> *_Nullable *_Nullable)outApps {
     pthread_mutex_lock(&_prefsMutex);
     struct stat st;
     const char *path = CPVNPrefsPath.fileSystemRepresentation;
     if (stat(path, &st) != 0) {
         _cachedPrefs = CPVNDefaultConfig();
+        _sttReplacements = @{};
+        _placeAliases = @{};
+        _appAliases = @{};
         _prefsLoaded = NO;
         _prefsMtime.tv_sec = 0;
         _prefsMtime.tv_nsec = 0;
         _prefsSize = -1;
         CPVNConfig out = _cachedPrefs;
+        if (outSTT) *outSTT = _sttReplacements;
+        if (outPlaces) *outPlaces = _placeAliases;
+        if (outApps) *outApps = _appAliases;
         pthread_mutex_unlock(&_prefsMutex);
         return out;
     }
@@ -543,6 +614,9 @@ typedef NS_ENUM(NSInteger, CPVNVoiceState) {
                      _prefsSize == st.st_size;
     if (!unchanged) {
         CPVNConfig cfg = CPVNDefaultConfig();
+        NSDictionary<NSString *, NSString *> *sttDict = @{};
+        NSDictionary<NSString *, NSString *> *placeDict = @{};
+        NSDictionary<NSString *, NSString *> *appDict = @{};
         NSDictionary *dict = [NSDictionary dictionaryWithContentsOfFile:CPVNPrefsPath];
         if ([dict isKindOfClass:[NSDictionary class]]) {
             id v = dict[@"enabled"];
@@ -611,15 +685,33 @@ typedef NS_ENUM(NSInteger, CPVNVoiceState) {
             }
             v = dict[@"ytm_open_carbridge_portal"];
             if ([v respondsToSelector:@selector(boolValue)]) cfg.ytmOpenCarBridgePortal = [v boolValue];
+            v = dict[@"volume_step"];
+            if ([v respondsToSelector:@selector(doubleValue)]) {
+                double d = [v doubleValue];
+                if (d >= 0.05 && d <= 0.50) cfg.volumeStep = d;
+            }
+            sttDict = CPVNSanitizeStringDict(dict[@"stt_replacements"], NO);
+            placeDict = CPVNSanitizeStringDict(dict[@"place_aliases"], YES);
+            appDict = CPVNSanitizeStringDict(dict[@"app_aliases"], YES);
         }
         _cachedPrefs = cfg;
+        _sttReplacements = sttDict;
+        _placeAliases = placeDict;
+        _appAliases = appDict;
         _prefsLoaded = YES;
         _prefsMtime = st.st_mtimespec;
         _prefsSize = st.st_size;
     }
     CPVNConfig out = _cachedPrefs;
+    if (outSTT) *outSTT = _sttReplacements;
+    if (outPlaces) *outPlaces = _placeAliases;
+    if (outApps) *outApps = _appAliases;
     pthread_mutex_unlock(&_prefsMutex);
     return out;
+}
+
+- (CPVNConfig)loadConfig {
+    return [self loadConfigWithSTT:NULL places:NULL apps:NULL];
 }
 
 - (NSString *)stateLabel:(CPVNVoiceState)st {
@@ -1249,6 +1341,268 @@ typedef NS_ENUM(NSInteger, CPVNVoiceState) {
     return @{ @"ok": @NO, @"reason": @"timeout" };
 }
 
+- (NSDictionary<NSString *, id> *)requestCarPlayOpenApp:(NSString *)targetBundle {
+    if (!targetBundle || targetBundle.length == 0) {
+        return @{ @"ok": @NO, @"reason": @"empty_target" };
+    }
+    uint64_t seq = 0;
+    int ackTok = NOTIFY_TOKEN_INVALID;
+    @synchronized (self) {
+        self.openURLSeq = (self.openURLSeq + 1ULL) & 0x3FFFFFFFFFFFFFFFULL;
+        if (self.openURLSeq == 0ULL) {
+            self.openURLSeq = 1ULL;
+        }
+        seq = self.openURLSeq;
+        if (self.carPlayOpenAppAckToken == NOTIFY_TOKEN_INVALID) {
+            int tok = NOTIFY_TOKEN_INVALID;
+            if (notify_register_check(CPVNNotifyCarPlayOpenAppAck, &tok) == NOTIFY_STATUS_OK) {
+                self.carPlayOpenAppAckToken = tok;
+            }
+        }
+        ackTok = self.carPlayOpenAppAckToken;
+    }
+    if (ackTok == NOTIFY_TOKEN_INVALID) {
+        return @{ @"ok": @NO, @"reason": @"ack_register_failed" };
+    }
+
+    NSString *payload = [NSString stringWithFormat:@"%llu\n%@\n", (unsigned long long)seq, targetBundle];
+    NSData *bytes = [payload dataUsingEncoding:NSUTF8StringEncoding];
+    if (!bytes || bytes.length == 0 || bytes.length > 512) {
+        return @{ @"ok": @NO, @"reason": @"bad_payload_len" };
+    }
+
+    NSString *tmpPath = [NSString stringWithFormat:@"/var/jb/tmp/.carplay-vn-voice-carplay-openapp.%d.tmp", (int)getpid()];
+    const char *cTmp = tmpPath.fileSystemRepresentation;
+    const char *cDst = CPVNCarPlayOpenAppPath.fileSystemRepresentation;
+    int fd = open(cTmp, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0644);
+    if (fd < 0) {
+        return @{ @"ok": @NO, @"reason": @"open_tmp_failed" };
+    }
+    ssize_t written = write(fd, bytes.bytes, bytes.length);
+    close(fd);
+    if (written != (ssize_t)bytes.length) {
+        (void)unlink(cTmp);
+        return @{ @"ok": @NO, @"reason": @"write_failed" };
+    }
+    (void)chmod(cTmp, 0644);
+    if (rename(cTmp, cDst) != 0) {
+        (void)unlink(cTmp);
+        return @{ @"ok": @NO, @"reason": @"rename_failed" };
+    }
+
+    uint32_t postRc = notify_post(CPVNNotifyCarPlayOpenApp);
+    if (postRc != NOTIFY_STATUS_OK) {
+        return @{ @"ok": @NO, @"reason": @"notify_post_failed", @"rc": @(postRc) };
+    }
+
+    double deadline = CPVNMonotonicSeconds() + 0.80;
+    while (CPVNMonotonicSeconds() < deadline) {
+        usleep(25000);
+        uint64_t ackState = 0;
+        if (notify_get_state(ackTok, &ackState) == NOTIFY_STATUS_OK && (ackState >> 2) == seq) {
+            uint64_t code = ackState & 0x3ULL;
+            if (code == 1ULL) {
+                CPVNAppendLog([NSString stringWithFormat:@"carplay_openapp target=%@ ok=1", targetBundle]);
+                return @{ @"ok": @YES, @"via": @"carplay", @"reason": @"launched" };
+            }
+            if (code == 2ULL) {
+                CPVNAppendLog([NSString stringWithFormat:@"carplay_openapp target=%@ ok=0 reason=app_not_found", targetBundle]);
+                return @{ @"ok": @NO, @"via": @"carplay", @"reason": @"app_not_found" };
+            }
+            CPVNAppendLog([NSString stringWithFormat:@"carplay_openapp target=%@ ok=0 reason=failed code=%llu", targetBundle, (unsigned long long)code]);
+            return @{ @"ok": @NO, @"via": @"carplay", @"reason": @"failed", @"code": @(code) };
+        }
+    }
+    CPVNAppendLog([NSString stringWithFormat:@"carplay_openapp target=%@ ok=0 reason=timeout", targetBundle]);
+    return @{ @"ok": @NO, @"via": @"carplay", @"reason": @"timeout" };
+}
+
+- (NSDictionary<NSString *, id> *)requestCarPlayGoHome {
+    uint64_t seq = 0;
+    int ackTok = NOTIFY_TOKEN_INVALID;
+    @synchronized (self) {
+        self.openURLSeq = (self.openURLSeq + 1ULL) & 0x3FFFFFFFFFFFFFFFULL;
+        if (self.openURLSeq == 0ULL) {
+            self.openURLSeq = 1ULL;
+        }
+        seq = self.openURLSeq;
+        if (self.carPlayGoHomeAckToken == NOTIFY_TOKEN_INVALID) {
+            int tok = NOTIFY_TOKEN_INVALID;
+            if (notify_register_check(CPVNNotifyCarPlayGoHomeAck, &tok) == NOTIFY_STATUS_OK) {
+                self.carPlayGoHomeAckToken = tok;
+            }
+        }
+        ackTok = self.carPlayGoHomeAckToken;
+    }
+    if (ackTok == NOTIFY_TOKEN_INVALID) {
+        return @{ @"ok": @NO, @"reason": @"ack_register_failed" };
+    }
+
+    NSString *payload = [NSString stringWithFormat:@"%llu\n", (unsigned long long)seq];
+    NSData *bytes = [payload dataUsingEncoding:NSUTF8StringEncoding];
+    NSString *tmpPath = [NSString stringWithFormat:@"/var/jb/tmp/.carplay-vn-voice-carplay-gohome.%d.tmp", (int)getpid()];
+    const char *cTmp = tmpPath.fileSystemRepresentation;
+    const char *cDst = CPVNCarPlayGoHomePath.fileSystemRepresentation;
+    int fd = open(cTmp, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0644);
+    if (fd < 0) {
+        return @{ @"ok": @NO, @"reason": @"open_tmp_failed" };
+    }
+    ssize_t written = write(fd, bytes.bytes, bytes.length);
+    close(fd);
+    if (written != (ssize_t)bytes.length) {
+        (void)unlink(cTmp);
+        return @{ @"ok": @NO, @"reason": @"write_failed" };
+    }
+    (void)chmod(cTmp, 0644);
+    if (rename(cTmp, cDst) != 0) {
+        (void)unlink(cTmp);
+        return @{ @"ok": @NO, @"reason": @"rename_failed" };
+    }
+
+    uint32_t postRc = notify_post(CPVNNotifyCarPlayGoHome);
+    if (postRc != NOTIFY_STATUS_OK) {
+        return @{ @"ok": @NO, @"reason": @"notify_post_failed", @"rc": @(postRc) };
+    }
+
+    double deadline = CPVNMonotonicSeconds() + 0.65;
+    while (CPVNMonotonicSeconds() < deadline) {
+        usleep(25000);
+        uint64_t ackState = 0;
+        if (notify_get_state(ackTok, &ackState) == NOTIFY_STATUS_OK && (ackState >> 2) == seq) {
+            uint64_t code = ackState & 0x3ULL;
+            if (code == 1ULL) {
+                CPVNAppendLog(@"carplay_gohome ok=1");
+                return @{ @"ok": @YES, @"via": @"carplay", @"reason": @"ok" };
+            }
+            CPVNAppendLog([NSString stringWithFormat:@"carplay_gohome ok=0 reason=failed code=%llu", (unsigned long long)code]);
+            return @{ @"ok": @NO, @"via": @"carplay", @"reason": @"failed", @"code": @(code) };
+        }
+    }
+    CPVNAppendLog(@"carplay_gohome ok=0 reason=timeout");
+    return @{ @"ok": @NO, @"via": @"carplay", @"reason": @"timeout" };
+}
+
+- (NSDictionary<NSString *, id> *)applyVolumeIntent:(cpvn_intent_t)intent
+                                            percent:(int)percent
+                                               step:(double)step {
+    (void)dlopen("/System/Library/PrivateFrameworks/MediaExperience.framework/MediaExperience", RTLD_LAZY);
+    Class avscCls = NSClassFromString(@"AVSystemController");
+    if (!avscCls) {
+        (void)dlopen("/System/Library/PrivateFrameworks/Celestial.framework/Celestial", RTLD_LAZY);
+        avscCls = NSClassFromString(@"AVSystemController");
+    }
+    SEL sharedSel = NSSelectorFromString(@"sharedAVSystemController");
+    SEL getSel = NSSelectorFromString(@"getVolume:forCategory:");
+    SEL setSel = NSSelectorFromString(@"setVolumeTo:forCategory:");
+    if (!avscCls || !sharedSel || ![avscCls respondsToSelector:sharedSel]) {
+        CPVNAppendLog(@"volume_change ok=0 reason=avsystemcontroller_missing");
+        return @{ @"ok": @NO, @"reason": @"avsystemcontroller_missing" };
+    }
+    id ctrl = nil;
+    @try {
+        ctrl = ((id (*)(Class, SEL))objc_msgSend)(avscCls, sharedSel);
+    } @catch (NSException *ex) {
+        (void)ex;
+        ctrl = nil;
+    }
+    if (!ctrl || !getSel || !setSel || ![ctrl respondsToSelector:getSel] || ![ctrl respondsToSelector:setSel]) {
+        CPVNAppendLog(@"volume_change ok=0 reason=volume_selectors_missing");
+        return @{ @"ok": @NO, @"reason": @"volume_selectors_missing" };
+    }
+
+    NSString *category = @"Audio/Video";
+    float before = 0.0f;
+    BOOL got = NO;
+    @try {
+        got = ((BOOL (*)(id, SEL, float *, id))objc_msgSend)(ctrl, getSel, &before, category);
+    } @catch (NSException *ex) {
+        (void)ex;
+        got = NO;
+    }
+    if (!got) {
+        before = self.lastNonZeroVolume > 0.05f ? self.lastNonZeroVolume : 0.5f;
+    }
+    if (before < 0.0f) before = 0.0f;
+    if (before > 1.0f) before = 1.0f;
+
+    float after = before;
+    NSString *action = @"none";
+    float fStep = (float)((step >= 0.05 && step <= 0.50) ? step : 0.15);
+    switch (intent) {
+        case CPVN_INTENT_VOLUME_UP:
+            action = @"up";
+            after = before + fStep;
+            break;
+        case CPVN_INTENT_VOLUME_DOWN:
+            action = @"down";
+            after = before - fStep;
+            break;
+        case CPVN_INTENT_VOLUME_MUTE:
+            action = @"mute";
+            if (before > 0.01f) {
+                self.lastNonZeroVolume = before;
+            }
+            after = 0.0f;
+            break;
+        case CPVN_INTENT_VOLUME_UNMUTE:
+            action = @"unmute";
+            after = (self.lastNonZeroVolume > 0.05f && self.lastNonZeroVolume <= 1.0f) ? self.lastNonZeroVolume : 0.5f;
+            break;
+        case CPVN_INTENT_VOLUME_SET:
+            action = @"set";
+            after = ((float)percent) / 100.0f;
+            break;
+        default:
+            return @{ @"ok": @NO, @"reason": @"invalid_volume_intent" };
+    }
+    if (after < 0.0f) after = 0.0f;
+    if (after > 1.0f) after = 1.0f;
+    if (after > 0.01f && intent != CPVN_INTENT_VOLUME_MUTE) {
+        self.lastNonZeroVolume = after;
+    }
+
+    BOOL setOk = NO;
+    @try {
+        setOk = ((BOOL (*)(id, SEL, float, id))objc_msgSend)(ctrl, setSel, after, category);
+    } @catch (NSException *ex) {
+        (void)ex;
+        setOk = NO;
+    }
+    CPVNAppendLog([NSString stringWithFormat:@"volume_change action=%@ before=%.2f after=%.2f ok=%d",
+                   action, before, after, setOk ? 1 : 0]);
+    return @{
+        @"ok": @(setOk),
+        @"action": action,
+        @"volume_before": @((double)before),
+        @"volume_after": @((double)after),
+        @"reason": setOk ? @"ok" : @"set_volume_failed"
+    };
+}
+
+- (BOOL)openAppViaWorkspaceFallback:(NSString *)targetBundle {
+    NSString *bid = targetBundle;
+    if ([bid isEqualToString:@"__carbridge_ytm__"]) {
+        bid = @"com.google.ios.youtubemusic";
+    } else if ([bid isEqualToString:@"__carbridge_yt__"]) {
+        bid = @"com.google.ios.youtube";
+    } else if ([bid isEqualToString:@"__auto_tpms__"]) {
+        return NO;
+    }
+    id ws = CPVNWorkspace();
+    SEL sel = NSSelectorFromString(@"openApplicationWithBundleID:");
+    if (!ws || !sel || ![ws respondsToSelector:sel] || bid.length == 0) {
+        return NO;
+    }
+    @try {
+        BOOL ok = ((BOOL (*)(id, SEL, id))objc_msgSend)(ws, sel, bid);
+        CPVNAppendLog([NSString stringWithFormat:@"openapp_workspace_fallback bundle=%@ ok=%d", bid, ok ? 1 : 0]);
+        return ok;
+    } @catch (NSException *ex) {
+        (void)ex;
+        return NO;
+    }
+}
+
 - (NSDictionary<NSString *, id> *)dumpCarPlayApps {
     uint64_t seq = 0;
     int dumpTok = NOTIFY_TOKEN_INVALID;
@@ -1692,6 +2046,139 @@ typedef NS_ENUM(NSInteger, CPVNVoiceState) {
     }
 }
 
+static NSString *CPVNFoldLower(NSString *input) {
+    if (!input || input.length == 0) {
+        return @"";
+    }
+    NSString *f = [input stringByFoldingWithOptions:(NSCaseInsensitiveSearch | NSDiacriticInsensitiveSearch)
+                                             locale:[NSLocale localeWithLocaleIdentifier:@"vi_VN"]];
+    f = [f stringByReplacingOccurrencesOfString:@"đ" withString:@"d"];
+    f = [f stringByReplacingOccurrencesOfString:@"Đ" withString:@"d"];
+    NSCharacterSet *ws = [NSCharacterSet whitespaceAndNewlineCharacterSet];
+    NSArray<NSString *> *parts = [[f lowercaseString] componentsSeparatedByCharactersInSet:ws];
+    NSMutableArray<NSString *> *clean = [NSMutableArray array];
+    for (NSString *p in parts) {
+        if (p.length > 0) [clean addObject:p];
+    }
+    return [clean componentsJoinedByString:@" "] ?: @"";
+}
+
+static NSString *CPVNApplySTTReplacements(NSString *utterance,
+                                          NSDictionary<NSString *, NSString *> *map,
+                                          BOOL *outApplied) {
+    if (outApplied) *outApplied = NO;
+    if (!utterance || utterance.length == 0 || !map || map.count == 0) {
+        return utterance;
+    }
+    NSArray<NSString *> *keys = [[map allKeys] sortedArrayUsingComparator:^NSComparisonResult(NSString *a, NSString *b) {
+        if (a.length != b.length) return (a.length > b.length) ? NSOrderedAscending : NSOrderedDescending;
+        return [a compare:b];
+    }];
+    NSMutableString *work = [utterance mutableCopy];
+    NSCharacterSet *wordChars = [NSCharacterSet alphanumericCharacterSet];
+    BOOL applied = NO;
+    for (NSString *key in keys) {
+        NSString *val = map[key];
+        if (!val || key.length == 0) continue;
+        NSUInteger searchLoc = 0;
+        while (searchLoc < work.length) {
+            NSRange r = [work rangeOfString:key
+                                    options:NSCaseInsensitiveSearch
+                                      range:NSMakeRange(searchLoc, work.length - searchLoc)
+                                     locale:[NSLocale localeWithLocaleIdentifier:@"vi_VN"]];
+            if (r.location == NSNotFound) break;
+            BOOL leftOk = YES;
+            BOOL rightOk = YES;
+            if (r.location > 0) {
+                unichar c = [work characterAtIndex:r.location - 1];
+                if ([wordChars characterIsMember:c]) leftOk = NO;
+            }
+            NSUInteger endPos = r.location + r.length;
+            if (endPos < work.length) {
+                unichar c = [work characterAtIndex:endPos];
+                if ([wordChars characterIsMember:c]) rightOk = NO;
+            }
+            if (leftOk && rightOk) {
+                [work replaceCharactersInRange:r withString:val];
+                applied = YES;
+                searchLoc = r.location + val.length;
+            } else {
+                searchLoc = r.location + 1;
+            }
+        }
+    }
+    if (outApplied) *outApplied = applied;
+    return [work copy];
+}
+
+static NSString *CPVNResolveAppBundle(NSString *canonicalKey,
+                                      NSDictionary<NSString *, NSString *> *appAliases,
+                                      BOOL *outAliasApplied) {
+    if (outAliasApplied) *outAliasApplied = NO;
+    if (!canonicalKey || canonicalKey.length == 0) {
+        return nil;
+    }
+    NSString *folded = CPVNFoldLower(canonicalKey);
+    if (appAliases && appAliases.count > 0) {
+        NSString *overrideBid = appAliases[folded];
+        if (overrideBid.length > 0) {
+            if (outAliasApplied) *outAliasApplied = YES;
+            return overrideBid;
+        }
+    }
+    static NSDictionary<NSString *, NSString *> *kDefaults = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        kDefaults = @{
+            @"vietmap": @"vn.vietmap.live",
+            @"google_maps": @"com.google.Maps",
+            @"youtube_music": @"__carbridge_ytm__",
+            @"youtube": @"__carbridge_yt__",
+            @"spotify": @"com.spotify.client",
+            @"settings": @"com.apple.CarPlaySettings",
+            @"weather": @"com.apple.weather",
+            @"calendar": @"com.apple.mobilecal",
+            @"carbridge": @"com.leftyfl1p.carbridge13",
+            @"tpms": @"__auto_tpms__"
+        };
+    });
+    return kDefaults[folded];
+}
+
+static void CPVNBuildVietnameseTimeInfo(NSString **outTitle, NSString **outSubtitle, NSString **outSpeakText) {
+    NSCalendar *cal = [[NSCalendar alloc] initWithCalendarIdentifier:NSCalendarIdentifierGregorian];
+    cal.timeZone = [NSTimeZone localTimeZone];
+    NSDateComponents *c = [cal components:(NSCalendarUnitHour | NSCalendarUnitMinute) fromDate:[NSDate date]];
+    NSInteger hh = c.hour;
+    NSInteger mm = c.minute;
+    NSString *title = [NSString stringWithFormat:@"Bây giờ là %02ld:%02ld", (long)hh, (long)mm];
+    NSString *speak = (mm == 0)
+        ? [NSString stringWithFormat:@"Bây giờ là %ld giờ", (long)hh]
+        : [NSString stringWithFormat:@"Bây giờ là %ld giờ %ld phút", (long)hh, (long)mm];
+    if (outTitle) *outTitle = title;
+    if (outSubtitle) *outSubtitle = @"";
+    if (outSpeakText) *outSpeakText = speak;
+}
+
+static void CPVNBuildVietnameseDateInfo(NSString **outTitle, NSString **outSubtitle, NSString **outSpeakText) {
+    static NSArray<NSString *> *kWeekdays = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        kWeekdays = @[@"Chủ Nhật", @"Thứ Hai", @"Thứ Ba", @"Thứ Tư", @"Thứ Năm", @"Thứ Sáu", @"Thứ Bảy"];
+    });
+    NSCalendar *cal = [[NSCalendar alloc] initWithCalendarIdentifier:NSCalendarIdentifierGregorian];
+    cal.timeZone = [NSTimeZone localTimeZone];
+    NSDateComponents *c = [cal components:(NSCalendarUnitWeekday | NSCalendarUnitDay | NSCalendarUnitMonth | NSCalendarUnitYear)
+                                 fromDate:[NSDate date]];
+    NSInteger wIdx = (c.weekday >= 1 && c.weekday <= 7) ? (c.weekday - 1) : 0;
+    NSString *wName = kWeekdays[(NSUInteger)wIdx];
+    NSString *title = [NSString stringWithFormat:@"%@, %02ld/%02ld/%04ld", wName, (long)c.day, (long)c.month, (long)c.year];
+    NSString *speak = [NSString stringWithFormat:@"Hôm nay là %@, ngày %ld tháng %ld năm %ld", wName, (long)c.day, (long)c.month, (long)c.year];
+    if (outTitle) *outTitle = title;
+    if (outSubtitle) *outSubtitle = @"";
+    if (outSpeakText) *outSpeakText = speak;
+}
+
 static void CPVNIntentHudAndVoice(NSString *intentName, NSString **outHudTitle, NSString **outVoiceKey, NSString **outSpeakText) {
     NSString *hudTitle = @"Đã xong";
     NSString *voiceKey = nil;
@@ -1724,6 +2211,42 @@ static void CPVNIntentHudAndVoice(NSString *intentName, NSString **outHudTitle, 
         hudTitle = @"Bài trước";
         voiceKey = @"media_prev";
         speakText = @"Quay lại bài trước";
+    } else if ([intentName isEqualToString:@"OPEN_APP"]) {
+        hudTitle = @"Đang mở ứng dụng";
+        voiceKey = @"open_app";
+        speakText = @"Đang mở ứng dụng";
+    } else if ([intentName isEqualToString:@"GO_HOME"]) {
+        hudTitle = @"Về màn hình chính";
+        voiceKey = @"go_home";
+        speakText = @"Về màn hình chính";
+    } else if ([intentName isEqualToString:@"VOLUME_UP"]) {
+        hudTitle = @"Tăng âm lượng";
+        voiceKey = @"volume_up";
+        speakText = @"Đã tăng âm lượng";
+    } else if ([intentName isEqualToString:@"VOLUME_DOWN"]) {
+        hudTitle = @"Giảm âm lượng";
+        voiceKey = @"volume_down";
+        speakText = @"Đã giảm âm lượng";
+    } else if ([intentName isEqualToString:@"VOLUME_MUTE"]) {
+        hudTitle = @"Đã tắt tiếng";
+        voiceKey = @"volume_mute";
+        speakText = @"Đã tắt tiếng";
+    } else if ([intentName isEqualToString:@"VOLUME_UNMUTE"]) {
+        hudTitle = @"Đã bật tiếng";
+        voiceKey = @"volume_unmute";
+        speakText = @"Đã bật tiếng";
+    } else if ([intentName isEqualToString:@"VOLUME_SET"]) {
+        hudTitle = @"Chỉnh âm lượng";
+        voiceKey = @"volume_set";
+        speakText = @"Đã chỉnh âm lượng";
+    } else if ([intentName isEqualToString:@"QUERY_TIME"]) {
+        hudTitle = @"Giờ hiện tại";
+        voiceKey = nil;
+        speakText = nil;
+    } else if ([intentName isEqualToString:@"QUERY_DATE"]) {
+        hudTitle = @"Ngày hôm nay";
+        voiceKey = nil;
+        speakText = nil;
     }
     if (outHudTitle) *outHudTitle = hudTitle;
     if (outVoiceKey) *outVoiceKey = voiceKey;
@@ -1767,12 +2290,24 @@ static void CPVNErrorHudAndVoice(NSString *reason, NSString **outHudTitle, NSStr
     if (outDeferAudio) *outDeferAudio = NO;
     if (outQuery) *outQuery = @"";
 
+    NSDictionary<NSString *, NSString *> *sttMap = nil;
+    NSDictionary<NSString *, NSString *> *placeAliases = nil;
+    NSDictionary<NSString *, NSString *> *appAliases = nil;
+    CPVNConfig cfg = [self loadConfigWithSTT:&sttMap places:&placeAliases apps:&appAliases];
+
+    BOOL sttReplaced = NO;
+    NSString *effectiveUtt = CPVNApplySTTReplacements(utterance, sttMap, &sttReplaced);
+
     cpvn_command_t cmd;
     memset(&cmd, 0, sizeof(cmd));
-    if (!utterance || cpvn_parse_command(utterance.UTF8String, &cmd) != 0) {
+    if (!effectiveUtt || cpvn_parse_command(effectiveUtt.UTF8String, &cmd) != 0) {
         return [@{
             @"ok": @NO,
             @"intent": @"UNKNOWN",
+            @"query": @"",
+            @"alias_applied": @NO,
+            @"target": [NSNull null],
+            @"stt_replaced": @(sttReplaced),
             @"reason": @"invalid_utterance"
         } mutableCopy];
     }
@@ -1784,20 +2319,39 @@ static void CPVNErrorHudAndVoice(NSString *reason, NSString **outHudTitle, NSStr
     NSUInteger queryBytes = strlen(cmd.query);
     NSMutableDictionary<NSString *, id> *res = [NSMutableDictionary dictionary];
     res[@"intent"] = intentName;
+    res[@"query"] = query;
     res[@"query_bytes"] = @(queryBytes);
+    res[@"alias_applied"] = @NO;
+    res[@"stt_replaced"] = @(sttReplaced);
+    res[@"target"] = [NSNull null];
     res[@"resolved_url"] = [NSNull null];
     res[@"video_id"] = [NSNull null];
 
     switch (cmd.intent) {
         case CPVN_INTENT_NAVIGATE: {
+            NSString *effectiveQuery = query;
+            BOOL aliasApplied = NO;
+            if (placeAliases && placeAliases.count > 0 && query.length > 0) {
+                NSString *folded = CPVNFoldLower(query);
+                NSString *mapped = placeAliases[folded];
+                if (mapped.length > 0) {
+                    effectiveQuery = mapped;
+                    aliasApplied = YES;
+                }
+            }
+            res[@"alias_applied"] = @(aliasApplied);
+            res[@"query"] = effectiveQuery;
+            res[@"query_bytes"] = @([effectiveQuery lengthOfBytesUsingEncoding:NSUTF8StringEncoding]);
+            if (outQuery) *outQuery = effectiveQuery;
             char urlBuf[2048];
-            if (cpvn_build_gmaps_url(cmd.query, urlBuf, sizeof(urlBuf)) <= 0) {
+            if (cpvn_build_gmaps_url(effectiveQuery.UTF8String, urlBuf, sizeof(urlBuf)) <= 0) {
                 res[@"ok"] = @NO;
                 res[@"reason"] = @"gmaps_url_build_failed";
                 return res;
             }
             NSString *urlStr = [NSString stringWithUTF8String:urlBuf];
             res[@"resolved_url"] = urlStr ?: [NSNull null];
+            res[@"target"] = urlStr ?: [NSNull null];
             res[@"ok"] = @YES;
             return res;
         }
@@ -1898,6 +2452,76 @@ static void CPVNErrorHudAndVoice(NSString *reason, NSString **outHudTitle, NSStr
             if (outDeferAudio) *outDeferAudio = YES;
             return res;
 
+        case CPVN_INTENT_OPEN_APP: {
+            BOOL aliasApplied = NO;
+            NSString *targetBundle = CPVNResolveAppBundle(query, appAliases, &aliasApplied);
+            if (!targetBundle || targetBundle.length == 0) {
+                res[@"ok"] = @NO;
+                res[@"reason"] = @"unknown_app";
+                return res;
+            }
+            res[@"alias_applied"] = @(aliasApplied);
+            res[@"target"] = targetBundle;
+            res[@"ok"] = @YES;
+            return res;
+        }
+
+        case CPVN_INTENT_GO_HOME:
+            res[@"target"] = @"CARDashboard";
+            res[@"ok"] = @YES;
+            return res;
+
+        case CPVN_INTENT_VOLUME_UP:
+        case CPVN_INTENT_VOLUME_DOWN:
+        case CPVN_INTENT_VOLUME_MUTE:
+        case CPVN_INTENT_VOLUME_UNMUTE: {
+            res[@"target"] = @"AVSystemController";
+            res[@"volume_step"] = @(cfg.volumeStep);
+            res[@"ok"] = @YES;
+            if (outDeferAudio) *outDeferAudio = YES;
+            return res;
+        }
+
+        case CPVN_INTENT_VOLUME_SET: {
+            int pct = atoi(cmd.query);
+            if (pct < 0) pct = 0;
+            if (pct > 100) pct = 100;
+            res[@"target"] = @"AVSystemController";
+            res[@"volume_percent"] = @(pct);
+            res[@"volume_step"] = @(cfg.volumeStep);
+            res[@"ok"] = @YES;
+            if (outDeferAudio) *outDeferAudio = YES;
+            return res;
+        }
+
+        case CPVN_INTENT_QUERY_TIME: {
+            NSString *title = nil;
+            NSString *sub = nil;
+            NSString *speak = nil;
+            CPVNBuildVietnameseTimeInfo(&title, &sub, &speak);
+            res[@"target"] = @"local_clock";
+            res[@"hud_title"] = title ?: @"";
+            res[@"hud_subtitle"] = sub ?: @"";
+            res[@"speak_text"] = speak ?: @"";
+            res[@"dynamic_tts"] = @YES;
+            res[@"ok"] = @YES;
+            return res;
+        }
+
+        case CPVN_INTENT_QUERY_DATE: {
+            NSString *title = nil;
+            NSString *sub = nil;
+            NSString *speak = nil;
+            CPVNBuildVietnameseDateInfo(&title, &sub, &speak);
+            res[@"target"] = @"local_clock";
+            res[@"hud_title"] = title ?: @"";
+            res[@"hud_subtitle"] = sub ?: @"";
+            res[@"speak_text"] = speak ?: @"";
+            res[@"dynamic_tts"] = @YES;
+            res[@"ok"] = @YES;
+            return res;
+        }
+
         case CPVN_INTENT_NAV_STOP:
             res[@"ok"] = @YES;
             res[@"status"] = @"nav_stop_ack";
@@ -1950,6 +2574,57 @@ static void CPVNErrorHudAndVoice(NSString *reason, NSString **outHudTitle, NSStr
             return;
         }
 
+        case CPVN_INTENT_OPEN_APP: {
+            NSString *targetBundle = [res[@"target"] isKindOfClass:[NSString class]] ? (NSString *)res[@"target"] : nil;
+            if (!targetBundle || targetBundle.length == 0) {
+                res[@"ok"] = @NO;
+                res[@"reason"] = @"missing_target";
+                return;
+            }
+            NSDictionary *disp = [self requestCarPlayOpenApp:targetBundle];
+            BOOL dispOk = [disp[@"ok"] boolValue];
+            if (!dispOk && [self openAppViaWorkspaceFallback:targetBundle]) {
+                dispOk = YES;
+                disp = @{ @"ok": @YES, @"via": @"workspace_fallback", @"reason": @"launched" };
+            }
+            res[@"ok"] = @(dispOk);
+            res[@"dispatch"] = disp ?: @{};
+            if (!dispOk) {
+                res[@"reason"] = [disp[@"reason"] isKindOfClass:[NSString class]] ? disp[@"reason"] : @"open_app_failed";
+            }
+            return;
+        }
+
+        case CPVN_INTENT_GO_HOME: {
+            NSDictionary *disp = [self requestCarPlayGoHome];
+            BOOL dispOk = [disp[@"ok"] boolValue];
+            res[@"ok"] = @(dispOk);
+            res[@"dispatch"] = disp ?: @{};
+            if (!dispOk) {
+                res[@"reason"] = [disp[@"reason"] isKindOfClass:[NSString class]] ? disp[@"reason"] : @"go_home_failed";
+            }
+            return;
+        }
+
+        case CPVN_INTENT_VOLUME_UP:
+        case CPVN_INTENT_VOLUME_DOWN:
+        case CPVN_INTENT_VOLUME_MUTE:
+        case CPVN_INTENT_VOLUME_UNMUTE:
+        case CPVN_INTENT_VOLUME_SET: {
+            int pct = [res[@"volume_percent"] respondsToSelector:@selector(intValue)] ? [res[@"volume_percent"] intValue] : 0;
+            double step = [res[@"volume_step"] respondsToSelector:@selector(doubleValue)] ? [res[@"volume_step"] doubleValue] : 0.15;
+            NSDictionary *volRes = [self applyVolumeIntent:intent percent:pct step:step];
+            BOOL volOk = [volRes[@"ok"] boolValue];
+            res[@"ok"] = @(volOk);
+            res[@"dispatch"] = volRes ?: @{};
+            if (!volOk) {
+                res[@"reason"] = [volRes[@"reason"] isKindOfClass:[NSString class]] ? volRes[@"reason"] : @"volume_failed";
+            }
+            return;
+        }
+
+        case CPVN_INTENT_QUERY_TIME:
+        case CPVN_INTENT_QUERY_DATE:
         case CPVN_INTENT_NAV_STOP:
         case CPVN_INTENT_UNKNOWN:
         default:
@@ -2235,14 +2910,28 @@ static void CPVNErrorHudAndVoice(NSString *reason, NSString **outHudTitle, NSStr
             NSString *voiceKey = nil;
             NSString *speakText = nil;
             CPVNIntentHudAndVoice(intentName, &hudTitle, &voiceKey, &speakText);
-            [self emitHudPhase:@"result" title:hudTitle subtitle:querySub intent:intentName level:0.0 autoHideMs:2000 force:NO];
+            NSString *dynTitle = [execRes[@"hud_title"] isKindOfClass:[NSString class]] ? (NSString *)execRes[@"hud_title"] : nil;
+            NSString *dynSub = [execRes[@"hud_subtitle"] isKindOfClass:[NSString class]] ? (NSString *)execRes[@"hud_subtitle"] : nil;
+            NSString *dynSpeak = [execRes[@"speak_text"] isKindOfClass:[NSString class]] ? (NSString *)execRes[@"speak_text"] : nil;
+            BOOL isDynTTS = [execRes[@"dynamic_tts"] boolValue];
+            if (dynTitle.length > 0) hudTitle = dynTitle;
+            if (dynSub) querySub = dynSub;
+            if (dynSpeak.length > 0) speakText = dynSpeak;
+            [self emitHudPhase:@"result" title:hudTitle subtitle:querySub intent:intentName level:0.0 autoHideMs:(isDynTTS ? 3500 : 2000) force:NO];
             [self playChimeFreq1:1046.0 freq2:1318.0 duration:0.16];
             usleep(180000);
             if (self.audioPlayer) {
                 [self.audioPlayer stop];
                 self.audioPlayer = nil;
             }
-            [self playVoiceConfirmationKey:voiceKey fallbackText:speakText config:&cfg maxWaitSec:2.8];
+            if (isDynTTS && speakText.length > 0) {
+                NSString *mode = [NSString stringWithUTF8String:cfg.voicePromptMode] ?: @"bundled_first";
+                if (cfg.ttsConfirmation && ![mode isEqualToString:@"off"]) {
+                    [self speakVietnameseAndWait:speakText config:&cfg maxWaitSec:4.0];
+                }
+            } else {
+                [self playVoiceConfirmationKey:voiceKey fallbackText:speakText config:&cfg maxWaitSec:2.8];
+            }
         } else {
             NSString *errReason = [execRes[@"reason"] isKindOfClass:[NSString class]] ? (NSString *)execRes[@"reason"] : @"exec_failed";
             NSString *errTitle = nil;

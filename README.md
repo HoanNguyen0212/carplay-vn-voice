@@ -14,16 +14,16 @@ Dự án này **độc lập hoàn toàn** với:
 
 Tweak (`CarPlayVNVoiceProbe.dylib`) chỉ lọc đúng hai process: `com.apple.springboard` và `com.apple.CarPlayApp`, và mặc định chỉ chặn khi `enabled == YES` và đang trong CarPlay với nút thoại vô-lăng `buttonIdentifier == 6` (nút Home/CarPlay `5`, nút Home/Side/Headset Siri `1`–`4`, và sử dụng ngoài CarPlay được bỏ qua hoàn toàn; có thể bật lại `intercept_carplay_btn5` nếu cần).
 
-## Kiến trúc v0.3.2 (Unified Rootless Package)
+## Kiến trúc v0.4.0 (Unified Rootless Package)
 
 - **Tweak (`tweak/`):** `/var/jb/Library/MobileSubstrate/DynamicLibraries/CarPlayVNVoiceProbe.dylib` (+ `.plist` filter)
   - Chặn nút thoại vô-lăng CX-5 (`buttonIdentifier == 6` mặc định; `5` mặc định tắt để không kích hoạt nhầm khi CarPlay khởi động hoặc bấm nút Home) ở `SiriLongPressButtonSource` (CarPlay) và toàn bộ 10 selector `SiriActivationService` (SpringBoard), phát Darwin notification `com.hoan.carplayvnvoice.trigger` có khử trùng lặp liên tiến trình qua `com.hoan.carplayvnvoice.trigger.ts` và cửa sổ chờ khởi động CarPlay `carplay_startup_grace_sec` (`com.hoan.carplayvnvoice.carplay_init_ts`, `CLOCK_UPTIME_RAW`).
-  - Cầu nối mở URL gốc trên màn hình CarPlay (`com.hoan.carplayvnvoice.carplay_openurl` / `.ack`) và focus CarBridge (`com.hoan.carplayvnvoice.carplay_focus` / `.ack`) qua `CARDashboard` + `[CARApplication sharedApplicationLibrary]` (`applicationInfoForBundleIdentifier:` + `allInstalledApplications`, dự phòng `identifierToAppInfoMap`), ưu tiên `com.leftyfl1p.carbridge13.link.<stockId>`, `CBBridged`, và Portal `com.leftyfl1p.carbridge13`; hỗ trợ `comgooglemaps://`, `maps://`, `vnd.youtube.music://`, `youtubemusic://`, `vnd.youtube://`, `youtube://` (tự dự phòng sang cầu nối SpringBoard `com.hoan.carplayvnvoice.openurl`).
+  - Cầu nối mở URL gốc trên màn hình CarPlay (`com.hoan.carplayvnvoice.carplay_openurl` / `.ack`), focus CarBridge (`com.hoan.carplayvnvoice.carplay_focus` / `.ack`), mở ứng dụng (`com.hoan.carplayvnvoice.carplay_openapp` / `.ack`, gồm `__carbridge_ytm__`, `__carbridge_yt__`, `__auto_tpms__`), và về màn hình chính (`com.hoan.carplayvnvoice.carplay_gohome` / `.ack`) qua `CARDashboard` + `[CARApplication sharedApplicationLibrary]` (`applicationInfoForBundleIdentifier:` + `allInstalledApplications`, dự phòng `identifierToAppInfoMap`), ưu tiên `com.leftyfl1p.carbridge13.link.<stockId>`, `CBBridged`, và Portal `com.leftyfl1p.carbridge13`; hỗ trợ `comgooglemaps://`, `maps://`, `vnd.youtube.music://`, `youtubemusic://`, `vnd.youtube://`, `youtube://` (tự dự phòng sang cầu nối SpringBoard `com.hoan.carplayvnvoice.openurl`).
 - **Daemon & CLI (`daemon/`):** `/var/jb/usr/libexec/carplay-vn-voiced` (symlink `/var/jb/usr/bin/carplay-vn-voice-ctl`)
   - Chạy dưới quyền `mobile` với `ProcessType`/`POSIXSpawnType = Interactive` và tự nâng giới hạn Jetsam lên `48` MB bằng `memorystatus_control` (`MEMORYSTATUS_CMD_SET_JETSAM_TASK_LIMIT`, entitlement `com.apple.private.memorystatus`).
-  - Thu âm `AVAudioEngine` (ưu tiên `CarAudio`, dự phòng `BluetoothHFP`; chỉ bật `DefaultToSpeaker` khi không có CarAudio/HFP), phát âm báo WAV PCM in-memory, gọi `SFSpeechRecognizer` (`vi-VN`), chờ TTS hoàn tất qua `AVSpeechSynthesizerDelegate` trước khi hủy kích hoạt `AVAudioSession`, và **luôn khôi phục** `AVAudioSessionCategoryPlayback` (`MixWithOthers` + `NotifyOthersOnDeactivation`, retry 1 lần khi mã `560030580`).
-  - Lệnh CLI: `version`, `probe` (read-only), `status`, `test-stt` (im lặng, không đụng `AVAudioSession`), `test-openurl <url>`, `hud-test [phase] [title] [subtitle]`, `dump-carplay`, `dry-run <câu>`, `exec <câu>`, `trigger`, `cancel`.
-- **Core C99 (`core/`):** Phân tích khẩu lệnh tiếng Việt có dấu / không dấu (dẫn đường, dừng dẫn đường, YouTube Music, YouTube, điều khiển media) + builder URL / InnerTube JSON.
+  - Thu âm `AVAudioEngine` (ưu tiên `CarAudio`, dự phòng `BluetoothHFP`; chỉ bật `DefaultToSpeaker` khi không có CarAudio/HFP), phát âm báo WAV PCM in-memory, 17 clip giọng nói `vi-VN-HoaiMyNeural` đóng gói sẵn, gọi `SFSpeechRecognizer` (`vi-VN`), chờ TTS hoàn tất qua `AVSpeechSynthesizerDelegate` trước khi hủy kích hoạt `AVAudioSession`, điều chỉnh âm lượng qua `AVSystemController` sau khi nhả audio session, trả lời ngày/giờ ngoại tuyến, và **luôn khôi phục** `AVAudioSessionCategoryPlayback` (`MixWithOthers` + `NotifyOthersOnDeactivation`, retry 1 lần khi mã `560030580`).
+  - Lệnh CLI: `version`, `probe` (read-only), `status`, `test-stt` (im lặng, không đụng `AVAudioSession`), `test-openurl <url>`, `hud-test [phase] [title] [subtitle]`, `dump-carplay`, `dry-run <câu>`, `exec [--dry-run] <câu>`, `trigger`, `cancel`.
+- **Core C99 (`core/`):** Tier 1 NLU tiếng Việt có dấu / không dấu (lọc từ đệm lịch sự, dẫn đường linh hoạt & POI gần đây, chuẩn hóa số đọc tiếng Việt mở rộng, YouTube Music / YouTube với bảo toàn tên bài hát & thể loại, mở ứng dụng, về màn hình chính, âm lượng, hỏi ngày/giờ, điều khiển media; **tuyệt đối không có lệnh gọi điện**).
 
 ## Cấu hình (Hot-Reload)
 
@@ -46,6 +46,10 @@ Tùy chọn lưu tại `/var/jb/var/mobile/Library/Preferences/com.hoan.carplayv
 - `ytm_carbridge_bundle_id` (string, mặc định rỗng)
 - `carbridge_portal_bundle_id` (string, mặc định rỗng)
 - `ytm_open_carbridge_portal` (bool, mặc định `true`)
+- `volume_step` (double, mặc định `0.15`, phạm vi `0.05`–`0.50`)
+- `stt_replacements` (dict, mặc định `{}`): thay thế từ/cụm từ nhận sai trước khi parse
+- `place_aliases` (dict, mặc định `{}`): ánh xạ địa điểm cá nhân cho `NAVIGATE` (không lưu dữ liệu cá nhân trong repo)
+- `app_aliases` (dict, mặc định `{}`): ghi đè `bundle_id` cho `OPEN_APP`
 
 ## Build & Kiểm thử cục bộ
 
@@ -66,7 +70,7 @@ FINALPACKAGE=1 THEOS_PACKAGE_SCHEME=rootless THEOS_PACKAGE_COMPRESSION_TYPE=gzip
 sha256sum -c SHA256SUMS
 
 # Cài đặt / nâng cấp trực tiếp từ v0.1.0
-dpkg -i com.hoan.carplayvnvoice_0.3.2_iphoneos-arm64.deb
+dpkg -i com.hoan.carplayvnvoice_0.4.0_iphoneos-arm64.deb
 sbreload
 
 # Kiểm tra môi trường chỉ đọc

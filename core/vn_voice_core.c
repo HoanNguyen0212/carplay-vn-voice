@@ -250,9 +250,358 @@ typedef struct {
     cpvn_intent_t intent;
 } cpvn_rule_t;
 
-/* Exact-match rules (no query expected). */
+typedef struct {
+    const char *phrase;
+    const char *key;
+    int allow_xem;
+    int allow_kiem_tra;
+} cpvn_app_alias_t;
+
+typedef struct {
+    const char *phrase;
+    int ends_with_nhac;
+    cpvn_intent_t intent;
+} cpvn_prefix_rule_t;
+
+static int cpvn_parse_vn_number_0_100(const char *norm, int *val_out);
+
+/* Leading conversational/polite wrappers (longest-first, iterative up to 4 passes). */
+static const char *const CPVN_LEADING_WRAPPERS[] = {
+    "xin chao em", "xin chào em",
+    "cho anh biet", "cho anh biết",
+    "cho toi biet", "cho tôi biết",
+    "cho minh biet", "cho mình biết",
+    "anh can biet", "anh cần biết",
+    "toi can biet", "tôi cần biết",
+    "minh can biet", "mình cần biết",
+    "anh muon biet", "anh muốn biết",
+    "toi muon biet", "tôi muốn biết",
+    "minh muon biet", "mình muốn biết",
+    "tro ly oi", "trợ lý ơi",
+    "chao em", "chào em",
+    "gium minh", "giùm mình",
+    "giup minh", "giúp mình",
+    "minh muon", "mình muốn",
+    "xin chao", "xin chào",
+    "vui long", "vui lòng",
+    "gium anh", "giùm anh",
+    "gium toi", "giùm tôi",
+    "giup anh", "giúp anh",
+    "giup toi", "giúp tôi",
+    "anh muon", "anh muốn",
+    "toi muon", "tôi muốn",
+    "minh can", "mình cần",
+    "mina oi", "mina ơi",
+    "em muon", "em muốn",
+    "anh can", "anh cần",
+    "toi can", "tôi cần",
+    "cho minh", "cho mình",
+    "chi oi", "chị ơi",
+    "ban oi", "bạn ơi",
+    "lam on", "làm ơn",
+    "nho em", "nhờ em",
+    "ho anh", "hộ anh",
+    "ho toi", "hộ tôi",
+    "cho anh",
+    "cho toi", "cho tôi",
+    "cho em",
+    "em oi", "em ơi",
+    "a lo",
+    "okay",
+    "chao", "chào",
+    "nho", "nhờ",
+    "hay", "hãy",
+    "nay", "này",
+    "alo",
+    "hey",
+    "oi", "ơi",
+    "ne", "nè",
+    "ok",
+    "e", "ê"
+};
+
+/* Trailing conversational suffixes for exact commands (longest-first, max 3 passes). */
+static const char *const CPVN_EXACT_TRAILING[] = {
+    "duoc khong", "được không",
+    "giup minh", "giúp mình",
+    "gium minh", "giùm mình",
+    "giup anh", "giúp anh",
+    "giup toi", "giúp tôi",
+    "gium anh", "giùm anh",
+    "gium toi", "giùm tôi",
+    "mot chut", "một chút",
+    "cho minh", "cho mình",
+    "xem nao", "xem nào",
+    "mot ti", "một tí",
+    "mot cai", "một cái",
+    "ho anh", "hộ anh",
+    "ho toi", "hộ tôi",
+    "cho anh",
+    "cho toi", "cho tôi",
+    "nhe em", "nhé em",
+    "nha em",
+    "di em", "đi em",
+    "em oi", "em ơi",
+    "luon", "luôn",
+    "chut", "chút",
+    "thoi", "thôi",
+    "ngay",
+    "nhe", "nhé",
+    "voi", "với",
+    "nao", "nào",
+    "cai", "cái",
+    "nha",
+    "di", "đi",
+    "ti", "tí",
+    "em",
+    "ạ"
+};
+
+/*
+ * Trailing suffixes for NAVIGATE queries (longest-first, max 3 passes).
+ * NEVER strip bare 'anh' (protects Đông Anh) or 'vì' (protects Ba Vì) or bare ASCII 'a' (protects Tòa A / QL 1A).
+ */
+static const char *const CPVN_NAV_TRAILING[] = {
+    "bang google maps", "bằng google maps",
+    "tren google maps", "trên google maps",
+    "bang ban do", "bằng bản đồ",
+    "tren ban do", "trên bản đồ",
+    "duoc khong", "được không",
+    "giup minh", "giúp mình",
+    "gium minh", "giùm mình",
+    "giup anh", "giúp anh",
+    "giup toi", "giúp tôi",
+    "gium anh", "giùm anh",
+    "gium toi", "giùm tôi",
+    "cho minh", "cho mình",
+    "nhanh len", "nhanh lên",
+    "ho anh", "hộ anh",
+    "ho toi", "hộ tôi",
+    "cho anh",
+    "cho toi", "cho tôi",
+    "nhe em", "nhé em",
+    "nha em",
+    "di em", "đi em",
+    "em oi", "em ơi",
+    "luon", "luôn",
+    "ngay",
+    "nhe", "nhé",
+    "voi", "với",
+    "nao", "nào",
+    "nha",
+    "di", "đi",
+    "ạ"
+};
+
+/*
+ * Trailing assistant-directed suffixes for MUSIC queries (longest-first).
+ * NEVER strip bare 'đi', 'cho anh', 'cho tôi', 'với', 'em', 'anh' so song titles
+ * like 'Chạy Ngay Đi', 'Hãy Trao Cho Anh', 'Về Đây Nghe Em', 'Nắm Lấy Tay Anh' stay intact.
+ */
+static const char *const CPVN_MUSIC_TRAILING[] = {
+    "duoc khong", "được không",
+    "giup minh", "giúp mình",
+    "gium minh", "giùm mình",
+    "giup anh", "giúp anh",
+    "giup toi", "giúp tôi",
+    "gium anh", "giùm anh",
+    "gium toi", "giùm tôi",
+    "ho anh", "hộ anh",
+    "ho toi", "hộ tôi",
+    "nhe em", "nhé em",
+    "nha em",
+    "di em", "đi em",
+    "em oi", "em ơi",
+    "nhe", "nhé",
+    "nha",
+    "ạ"
+};
+
+typedef struct {
+    const char *phrase;
+    cpvn_intent_t intent;
+} cpvn_platform_suffix_t;
+
+/* Trailing platform override selectors for music queries (YTM before YT!). */
+static const cpvn_platform_suffix_t CPVN_MUSIC_PLATFORM_SUFFIXES[] = {
+    { "tren youtube music", CPVN_INTENT_PLAY_YTMUSIC },
+    { "trên youtube music", CPVN_INTENT_PLAY_YTMUSIC },
+    { "bang youtube music", CPVN_INTENT_PLAY_YTMUSIC },
+    { "bằng youtube music", CPVN_INTENT_PLAY_YTMUSIC },
+    { "o youtube music", CPVN_INTENT_PLAY_YTMUSIC },
+    { "ở youtube music", CPVN_INTENT_PLAY_YTMUSIC },
+    { "tren youtube", CPVN_INTENT_PLAY_YOUTUBE },
+    { "trên youtube", CPVN_INTENT_PLAY_YOUTUBE },
+    { "bang youtube", CPVN_INTENT_PLAY_YOUTUBE },
+    { "bằng youtube", CPVN_INTENT_PLAY_YOUTUBE },
+    { "o youtube", CPVN_INTENT_PLAY_YOUTUBE },
+    { "ở youtube", CPVN_INTENT_PLAY_YOUTUBE }
+};
+
+/* Exact-match rules (no query expected). Ordered to prevent collisions. */
 static const cpvn_rule_t CPVN_EXACT_RULES[] = {
-    /* Nav stop */
+    /* 1) GO_HOME (must run before NAVIGATE 've <place>') */
+    { "quay ve man hinh chinh", CPVN_INTENT_GO_HOME },
+    { "quay về màn hình chính", CPVN_INTENT_GO_HOME },
+    { "ve giao dien chinh", CPVN_INTENT_GO_HOME },
+    { "về giao diện chính", CPVN_INTENT_GO_HOME },
+    { "ra man hinh chinh", CPVN_INTENT_GO_HOME },
+    { "ra màn hình chính", CPVN_INTENT_GO_HOME },
+    { "ve man hinh chinh", CPVN_INTENT_GO_HOME },
+    { "về màn hình chính", CPVN_INTENT_GO_HOME },
+    { "man hinh chinh", CPVN_INTENT_GO_HOME },
+    { "màn hình chính", CPVN_INTENT_GO_HOME },
+    { "ve trang chu", CPVN_INTENT_GO_HOME },
+    { "về trang chủ", CPVN_INTENT_GO_HOME },
+    { "trang chu", CPVN_INTENT_GO_HOME },
+    { "trang chủ", CPVN_INTENT_GO_HOME },
+    { "ve dashboard", CPVN_INTENT_GO_HOME },
+    { "về dashboard", CPVN_INTENT_GO_HOME },
+    { "mo dashboard", CPVN_INTENT_GO_HOME },
+    { "mở dashboard", CPVN_INTENT_GO_HOME },
+    { "ve home", CPVN_INTENT_GO_HOME },
+    { "về home", CPVN_INTENT_GO_HOME },
+    { "thoat ung dung", CPVN_INTENT_GO_HOME },
+    { "thoát ứng dụng", CPVN_INTENT_GO_HOME },
+    { "dong ung dung", CPVN_INTENT_GO_HOME },
+    { "đóng ứng dụng", CPVN_INTENT_GO_HOME },
+    /* 2) QUERY_TIME */
+    { "bay gio la may gio", CPVN_INTENT_QUERY_TIME },
+    { "bây giờ là mấy giờ", CPVN_INTENT_QUERY_TIME },
+    { "bay gio may gio", CPVN_INTENT_QUERY_TIME },
+    { "bây giờ mấy giờ", CPVN_INTENT_QUERY_TIME },
+    { "hien tai may gio", CPVN_INTENT_QUERY_TIME },
+    { "hiện tại mấy giờ", CPVN_INTENT_QUERY_TIME },
+    { "gio la may gio", CPVN_INTENT_QUERY_TIME },
+    { "giờ là mấy giờ", CPVN_INTENT_QUERY_TIME },
+    { "may gio roi", CPVN_INTENT_QUERY_TIME },
+    { "mấy giờ rồi", CPVN_INTENT_QUERY_TIME },
+    { "may gio", CPVN_INTENT_QUERY_TIME },
+    { "mấy giờ", CPVN_INTENT_QUERY_TIME },
+    { "xem gio", CPVN_INTENT_QUERY_TIME },
+    { "xem giờ", CPVN_INTENT_QUERY_TIME },
+    /* 3) QUERY_DATE */
+    { "hom nay la ngay bao nhieu", CPVN_INTENT_QUERY_DATE },
+    { "hôm nay là ngày bao nhiêu", CPVN_INTENT_QUERY_DATE },
+    { "hom nay ngay bao nhieu", CPVN_INTENT_QUERY_DATE },
+    { "hôm nay ngày bao nhiêu", CPVN_INTENT_QUERY_DATE },
+    { "hom nay la ngay may", CPVN_INTENT_QUERY_DATE },
+    { "hôm nay là ngày mấy", CPVN_INTENT_QUERY_DATE },
+    { "hom nay ngay may", CPVN_INTENT_QUERY_DATE },
+    { "hôm nay ngày mấy", CPVN_INTENT_QUERY_DATE },
+    { "hom nay la thu may", CPVN_INTENT_QUERY_DATE },
+    { "hôm nay là thứ mấy", CPVN_INTENT_QUERY_DATE },
+    { "hom nay thu may", CPVN_INTENT_QUERY_DATE },
+    { "hôm nay thứ mấy", CPVN_INTENT_QUERY_DATE },
+    { "xem lich hom nay", CPVN_INTENT_QUERY_DATE },
+    { "xem lịch hôm nay", CPVN_INTENT_QUERY_DATE },
+    { "ngay hom nay", CPVN_INTENT_QUERY_DATE },
+    { "ngày hôm nay", CPVN_INTENT_QUERY_DATE },
+    { "xem ngay", CPVN_INTENT_QUERY_DATE },
+    { "xem ngày", CPVN_INTENT_QUERY_DATE },
+    /* 4) VOLUME_MUTE */
+    { "tat am thanh", CPVN_INTENT_VOLUME_MUTE },
+    { "tắt âm thanh", CPVN_INTENT_VOLUME_MUTE },
+    { "tat am luong", CPVN_INTENT_VOLUME_MUTE },
+    { "tắt âm lượng", CPVN_INTENT_VOLUME_MUTE },
+    { "tat tieng", CPVN_INTENT_VOLUME_MUTE },
+    { "tắt tiếng", CPVN_INTENT_VOLUME_MUTE },
+    { "tat am", CPVN_INTENT_VOLUME_MUTE },
+    { "tắt âm", CPVN_INTENT_VOLUME_MUTE },
+    { "im tieng", CPVN_INTENT_VOLUME_MUTE },
+    { "im tiếng", CPVN_INTENT_VOLUME_MUTE },
+    { "khoa tieng", CPVN_INTENT_VOLUME_MUTE },
+    { "khóa tiếng", CPVN_INTENT_VOLUME_MUTE },
+    { "mute", CPVN_INTENT_VOLUME_MUTE },
+    /* 5) VOLUME_UNMUTE */
+    { "bo tat tieng", CPVN_INTENT_VOLUME_UNMUTE },
+    { "bỏ tắt tiếng", CPVN_INTENT_VOLUME_UNMUTE },
+    { "bat am thanh", CPVN_INTENT_VOLUME_UNMUTE },
+    { "bật âm thanh", CPVN_INTENT_VOLUME_UNMUTE },
+    { "bat am luong", CPVN_INTENT_VOLUME_UNMUTE },
+    { "bật âm lượng", CPVN_INTENT_VOLUME_UNMUTE },
+    { "mo am thanh", CPVN_INTENT_VOLUME_UNMUTE },
+    { "mở âm thanh", CPVN_INTENT_VOLUME_UNMUTE },
+    { "bat tieng", CPVN_INTENT_VOLUME_UNMUTE },
+    { "bật tiếng", CPVN_INTENT_VOLUME_UNMUTE },
+    { "mo tieng", CPVN_INTENT_VOLUME_UNMUTE },
+    { "mở tiếng", CPVN_INTENT_VOLUME_UNMUTE },
+    { "unmute", CPVN_INTENT_VOLUME_UNMUTE },
+    /* 6) VOLUME_UP */
+    { "tang am luong len", CPVN_INTENT_VOLUME_UP },
+    { "tăng âm lượng lên", CPVN_INTENT_VOLUME_UP },
+    { "tang am luong", CPVN_INTENT_VOLUME_UP },
+    { "tăng âm lượng", CPVN_INTENT_VOLUME_UP },
+    { "am luong to len", CPVN_INTENT_VOLUME_UP },
+    { "âm lượng to lên", CPVN_INTENT_VOLUME_UP },
+    { "tang am thanh", CPVN_INTENT_VOLUME_UP },
+    { "tăng âm thanh", CPVN_INTENT_VOLUME_UP },
+    { "tang volume", CPVN_INTENT_VOLUME_UP },
+    { "tăng volume", CPVN_INTENT_VOLUME_UP },
+    { "to tieng len", CPVN_INTENT_VOLUME_UP },
+    { "to tiếng lên", CPVN_INTENT_VOLUME_UP },
+    { "nhac to len", CPVN_INTENT_VOLUME_UP },
+    { "nhạc to lên", CPVN_INTENT_VOLUME_UP },
+    { "van to len", CPVN_INTENT_VOLUME_UP },
+    { "vặn to lên", CPVN_INTENT_VOLUME_UP },
+    { "mo to len", CPVN_INTENT_VOLUME_UP },
+    { "mở to lên", CPVN_INTENT_VOLUME_UP },
+    { "tang tieng", CPVN_INTENT_VOLUME_UP },
+    { "tăng tiếng", CPVN_INTENT_VOLUME_UP },
+    { "to len", CPVN_INTENT_VOLUME_UP },
+    { "to lên", CPVN_INTENT_VOLUME_UP },
+    { "to hon", CPVN_INTENT_VOLUME_UP },
+    { "to hơn", CPVN_INTENT_VOLUME_UP },
+    { "lon len", CPVN_INTENT_VOLUME_UP },
+    { "lớn lên", CPVN_INTENT_VOLUME_UP },
+    { "lon hon", CPVN_INTENT_VOLUME_UP },
+    { "lớn hơn", CPVN_INTENT_VOLUME_UP },
+    /* 7) VOLUME_DOWN */
+    { "giam am luong xuong", CPVN_INTENT_VOLUME_DOWN },
+    { "giảm âm lượng xuống", CPVN_INTENT_VOLUME_DOWN },
+    { "giam am luong", CPVN_INTENT_VOLUME_DOWN },
+    { "giảm âm lượng", CPVN_INTENT_VOLUME_DOWN },
+    { "am luong nho xuong", CPVN_INTENT_VOLUME_DOWN },
+    { "âm lượng nhỏ xuống", CPVN_INTENT_VOLUME_DOWN },
+    { "am luong nho lai", CPVN_INTENT_VOLUME_DOWN },
+    { "âm lượng nhỏ lại", CPVN_INTENT_VOLUME_DOWN },
+    { "nhac nho xuong", CPVN_INTENT_VOLUME_DOWN },
+    { "nhạc nhỏ xuống", CPVN_INTENT_VOLUME_DOWN },
+    { "nhac nho lai", CPVN_INTENT_VOLUME_DOWN },
+    { "nhạc nhỏ lại", CPVN_INTENT_VOLUME_DOWN },
+    { "van nho xuong", CPVN_INTENT_VOLUME_DOWN },
+    { "vặn nhỏ xuống", CPVN_INTENT_VOLUME_DOWN },
+    { "giam am thanh", CPVN_INTENT_VOLUME_DOWN },
+    { "giảm âm thanh", CPVN_INTENT_VOLUME_DOWN },
+    { "giam volume", CPVN_INTENT_VOLUME_DOWN },
+    { "giảm volume", CPVN_INTENT_VOLUME_DOWN },
+    { "ha am luong", CPVN_INTENT_VOLUME_DOWN },
+    { "hạ âm lượng", CPVN_INTENT_VOLUME_DOWN },
+    { "giam tieng", CPVN_INTENT_VOLUME_DOWN },
+    { "giảm tiếng", CPVN_INTENT_VOLUME_DOWN },
+    { "ha tieng", CPVN_INTENT_VOLUME_DOWN },
+    { "hạ tiếng", CPVN_INTENT_VOLUME_DOWN },
+    { "nho xuong", CPVN_INTENT_VOLUME_DOWN },
+    { "nhỏ xuống", CPVN_INTENT_VOLUME_DOWN },
+    { "nho di", CPVN_INTENT_VOLUME_DOWN },
+    { "nhỏ đi", CPVN_INTENT_VOLUME_DOWN },
+    { "nho lai", CPVN_INTENT_VOLUME_DOWN },
+    { "nhỏ lại", CPVN_INTENT_VOLUME_DOWN },
+    { "nho hon", CPVN_INTENT_VOLUME_DOWN },
+    { "nhỏ hơn", CPVN_INTENT_VOLUME_DOWN },
+    { "be lai", CPVN_INTENT_VOLUME_DOWN },
+    { "bé lại", CPVN_INTENT_VOLUME_DOWN },
+    { "be di", CPVN_INTENT_VOLUME_DOWN },
+    { "bé đi", CPVN_INTENT_VOLUME_DOWN },
+    /* 8) NAV_STOP */
+    { "thoi khong di nua", CPVN_INTENT_NAV_STOP },
+    { "thôi không đi nữa", CPVN_INTENT_NAV_STOP },
+    { "khong di nua", CPVN_INTENT_NAV_STOP },
+    { "không đi nữa", CPVN_INTENT_NAV_STOP },
+    { "thoat dan duong", CPVN_INTENT_NAV_STOP },
+    { "thoát dẫn đường", CPVN_INTENT_NAV_STOP },
+    { "thoat chi duong", CPVN_INTENT_NAV_STOP },
+    { "thoát chỉ đường", CPVN_INTENT_NAV_STOP },
     { "tat dan duong", CPVN_INTENT_NAV_STOP },
     { "tắt dẫn đường", CPVN_INTENT_NAV_STOP },
     { "dung dan duong", CPVN_INTENT_NAV_STOP },
@@ -265,209 +614,905 @@ static const cpvn_rule_t CPVN_EXACT_RULES[] = {
     { "hủy chỉ đường", CPVN_INTENT_NAV_STOP },
     { "dung chi duong", CPVN_INTENT_NAV_STOP },
     { "dừng chỉ đường", CPVN_INTENT_NAV_STOP },
-    /* Media pause */
-    { "dung nhac", CPVN_INTENT_MEDIA_PAUSE },
-    { "dừng nhạc", CPVN_INTENT_MEDIA_PAUSE },
+    { "huy lo trinh", CPVN_INTENT_NAV_STOP },
+    { "hủy lộ trình", CPVN_INTENT_NAV_STOP },
+    { "dung lo trinh", CPVN_INTENT_NAV_STOP },
+    { "dừng lộ trình", CPVN_INTENT_NAV_STOP },
+    { "huy duong di", CPVN_INTENT_NAV_STOP },
+    { "hủy đường đi", CPVN_INTENT_NAV_STOP },
+    { "tat dinh vi", CPVN_INTENT_NAV_STOP },
+    { "tắt định vị", CPVN_INTENT_NAV_STOP },
+    { "dung dinh vi", CPVN_INTENT_NAV_STOP },
+    { "dừng định vị", CPVN_INTENT_NAV_STOP },
+    { "tat ban do", CPVN_INTENT_NAV_STOP },
+    { "tắt bản đồ", CPVN_INTENT_NAV_STOP },
+    { "dong ban do", CPVN_INTENT_NAV_STOP },
+    { "đóng bản đồ", CPVN_INTENT_NAV_STOP },
+    /* 9) MEDIA_PAUSE */
     { "dung phat nhac", CPVN_INTENT_MEDIA_PAUSE },
     { "dừng phát nhạc", CPVN_INTENT_MEDIA_PAUSE },
     { "tam dung nhac", CPVN_INTENT_MEDIA_PAUSE },
     { "tạm dừng nhạc", CPVN_INTENT_MEDIA_PAUSE },
+    { "dung nhac", CPVN_INTENT_MEDIA_PAUSE },
+    { "dừng nhạc", CPVN_INTENT_MEDIA_PAUSE },
+    { "ngung nhac", CPVN_INTENT_MEDIA_PAUSE },
+    { "ngừng nhạc", CPVN_INTENT_MEDIA_PAUSE },
+    { "ngung phat", CPVN_INTENT_MEDIA_PAUSE },
+    { "ngừng phát", CPVN_INTENT_MEDIA_PAUSE },
+    { "dung phat", CPVN_INTENT_MEDIA_PAUSE },
+    { "dừng phát", CPVN_INTENT_MEDIA_PAUSE },
+    { "dung lai", CPVN_INTENT_MEDIA_PAUSE },
+    { "dừng lại", CPVN_INTENT_MEDIA_PAUSE },
     { "tam dung", CPVN_INTENT_MEDIA_PAUSE },
     { "tạm dừng", CPVN_INTENT_MEDIA_PAUSE },
     { "tat nhac", CPVN_INTENT_MEDIA_PAUSE },
     { "tắt nhạc", CPVN_INTENT_MEDIA_PAUSE },
-    /* Media play / resume */
-    { "phat tiep", CPVN_INTENT_MEDIA_PLAY },
-    { "phát tiếp", CPVN_INTENT_MEDIA_PLAY },
+    { "stop nhac", CPVN_INTENT_MEDIA_PAUSE },
+    { "stop nhạc", CPVN_INTENT_MEDIA_PAUSE },
+    { "pause", CPVN_INTENT_MEDIA_PAUSE },
+    /* 10) MEDIA_PLAY */
     { "tiep tuc phat", CPVN_INTENT_MEDIA_PLAY },
     { "tiếp tục phát", CPVN_INTENT_MEDIA_PLAY },
+    { "tiep tuc nhac", CPVN_INTENT_MEDIA_PLAY },
+    { "tiếp tục nhạc", CPVN_INTENT_MEDIA_PLAY },
+    { "mo lai nhac", CPVN_INTENT_MEDIA_PLAY },
+    { "mở lại nhạc", CPVN_INTENT_MEDIA_PLAY },
+    { "phat tiep", CPVN_INTENT_MEDIA_PLAY },
+    { "phát tiếp", CPVN_INTENT_MEDIA_PLAY },
+    { "choi tiep", CPVN_INTENT_MEDIA_PLAY },
+    { "chơi tiếp", CPVN_INTENT_MEDIA_PLAY },
+    { "nghe tiep", CPVN_INTENT_MEDIA_PLAY },
+    { "nghe tiếp", CPVN_INTENT_MEDIA_PLAY },
     { "tiep tuc", CPVN_INTENT_MEDIA_PLAY },
     { "tiếp tục", CPVN_INTENT_MEDIA_PLAY },
     { "bat nhac", CPVN_INTENT_MEDIA_PLAY },
     { "bật nhạc", CPVN_INTENT_MEDIA_PLAY },
-    /* Media next */
+    { "resume", CPVN_INTENT_MEDIA_PLAY },
+    { "play", CPVN_INTENT_MEDIA_PLAY },
+    /* 11) MEDIA_NEXT */
     { "chuyen sang bai tiep theo", CPVN_INTENT_MEDIA_NEXT },
     { "chuyển sang bài tiếp theo", CPVN_INTENT_MEDIA_NEXT },
+    { "bo qua bai nay", CPVN_INTENT_MEDIA_NEXT },
+    { "bỏ qua bài này", CPVN_INTENT_MEDIA_NEXT },
+    { "bai ke tiep", CPVN_INTENT_MEDIA_NEXT },
+    { "bài kế tiếp", CPVN_INTENT_MEDIA_NEXT },
+    { "qua bai khac", CPVN_INTENT_MEDIA_NEXT },
+    { "qua bài khác", CPVN_INTENT_MEDIA_NEXT },
     { "bai tiep theo", CPVN_INTENT_MEDIA_NEXT },
     { "bài tiếp theo", CPVN_INTENT_MEDIA_NEXT },
     { "qua bai", CPVN_INTENT_MEDIA_NEXT },
     { "qua bài", CPVN_INTENT_MEDIA_NEXT },
     { "bai tiep", CPVN_INTENT_MEDIA_NEXT },
     { "bài tiếp", CPVN_INTENT_MEDIA_NEXT },
+    { "bai sau", CPVN_INTENT_MEDIA_NEXT },
+    { "bài sau", CPVN_INTENT_MEDIA_NEXT },
+    { "bai khac", CPVN_INTENT_MEDIA_NEXT },
+    { "bài khác", CPVN_INTENT_MEDIA_NEXT },
     { "chuyen bai", CPVN_INTENT_MEDIA_NEXT },
     { "chuyển bài", CPVN_INTENT_MEDIA_NEXT },
-    /* Media prev */
+    { "doi bai", CPVN_INTENT_MEDIA_NEXT },
+    { "đổi bài", CPVN_INTENT_MEDIA_NEXT },
+    { "nhay bai", CPVN_INTENT_MEDIA_NEXT },
+    { "nhảy bài", CPVN_INTENT_MEDIA_NEXT },
+    { "bo qua", CPVN_INTENT_MEDIA_NEXT },
+    { "bỏ qua", CPVN_INTENT_MEDIA_NEXT },
+    { "next bai", CPVN_INTENT_MEDIA_NEXT },
+    { "next bài", CPVN_INTENT_MEDIA_NEXT },
+    { "skip bai", CPVN_INTENT_MEDIA_NEXT },
+    { "skip bài", CPVN_INTENT_MEDIA_NEXT },
+    { "next", CPVN_INTENT_MEDIA_NEXT },
+    { "skip", CPVN_INTENT_MEDIA_NEXT },
+    /* 12) MEDIA_PREV */
+    { "nghe lai bai vua roi", CPVN_INTENT_MEDIA_PREV },
+    { "nghe lại bài vừa rồi", CPVN_INTENT_MEDIA_PREV },
+    { "nghe lai bai truoc", CPVN_INTENT_MEDIA_PREV },
+    { "nghe lại bài trước", CPVN_INTENT_MEDIA_PREV },
+    { "phat lai bai truoc", CPVN_INTENT_MEDIA_PREV },
+    { "phát lại bài trước", CPVN_INTENT_MEDIA_PREV },
+    { "phat lai tu dau", CPVN_INTENT_MEDIA_PREV },
+    { "phát lại từ đầu", CPVN_INTENT_MEDIA_PREV },
     { "quay lai bai truoc", CPVN_INTENT_MEDIA_PREV },
     { "quay lại bài trước", CPVN_INTENT_MEDIA_PREV },
+    { "bai vua roi", CPVN_INTENT_MEDIA_PREV },
+    { "bài vừa rồi", CPVN_INTENT_MEDIA_PREV },
     { "bai truoc", CPVN_INTENT_MEDIA_PREV },
     { "bài trước", CPVN_INTENT_MEDIA_PREV },
+    { "bai cu", CPVN_INTENT_MEDIA_PREV },
+    { "bài cũ", CPVN_INTENT_MEDIA_PREV },
+    { "nghe lai", CPVN_INTENT_MEDIA_PREV },
+    { "nghe lại", CPVN_INTENT_MEDIA_PREV },
+    { "lui lai", CPVN_INTENT_MEDIA_PREV },
+    { "lùi lại", CPVN_INTENT_MEDIA_PREV },
     { "lui bai", CPVN_INTENT_MEDIA_PREV },
-    { "lùi bài", CPVN_INTENT_MEDIA_PREV }
+    { "lùi bài", CPVN_INTENT_MEDIA_PREV },
+    { "previous", CPVN_INTENT_MEDIA_PREV },
+    { "back bai", CPVN_INTENT_MEDIA_PREV },
+    { "back bài", CPVN_INTENT_MEDIA_PREV }
+};
+
+/* OPEN_APP canonical aliases (longest-first within each group). */
+static const cpvn_app_alias_t CPVN_APP_ALIASES[] = {
+    { "vietmap live", "vietmap", 0, 0 },
+    { "viet map live", "vietmap", 0, 0 },
+    { "việt map live", "vietmap", 0, 0 },
+    { "vietmap", "vietmap", 0, 0 },
+    { "viet map", "vietmap", 0, 0 },
+    { "việt map", "vietmap", 0, 0 },
+    { "việc map", "vietmap", 0, 0 },
+    { "việt mát", "vietmap", 0, 0 },
+    { "việt mét", "vietmap", 0, 0 },
+    { "ban do google", "google_maps", 0, 0 },
+    { "bản đồ google", "google_maps", 0, 0 },
+    { "google maps", "google_maps", 0, 0 },
+    { "google map", "google_maps", 0, 0 },
+    { "gu go map", "google_maps", 0, 0 },
+    { "ban do", "google_maps", 0, 0 },
+    { "bản đồ", "google_maps", 0, 0 },
+    { "maps", "google_maps", 0, 0 },
+    { "map", "google_maps", 0, 0 },
+    { "youtube music", "youtube_music", 0, 0 },
+    { "ung dung nhac", "youtube_music", 0, 0 },
+    { "ứng dụng nhạc", "youtube_music", 0, 0 },
+    { "yt music", "youtube_music", 0, 0 },
+    { "youtube", "youtube", 0, 0 },
+    { "opaline", "youtube", 0, 0 },
+    { "ytlite", "youtube", 0, 0 },
+    { "spotify", "spotify", 0, 0 },
+    { "ap suat lop", "tpms", 1, 1 },
+    { "áp suất lốp", "tpms", 1, 1 },
+    { "cam bien lop", "tpms", 1, 1 },
+    { "cảm biến lốp", "tpms", 1, 1 },
+    { "lop xe", "tpms", 1, 1 },
+    { "lốp xe", "tpms", 1, 1 },
+    { "banh xe", "tpms", 1, 1 },
+    { "bánh xe", "tpms", 1, 1 },
+    { "tpms", "tpms", 1, 1 },
+    { "cai dat", "settings", 0, 0 },
+    { "cài đặt", "settings", 0, 0 },
+    { "settings", "settings", 0, 0 },
+    { "thoi tiet", "weather", 1, 0 },
+    { "thời tiết", "weather", 1, 0 },
+    { "lich", "calendar", 1, 0 },
+    { "lịch", "calendar", 1, 0 },
+    { "carbridge", "carbridge", 0, 0 },
+    { "car bridge", "carbridge", 0, 0 },
+    { "portal", "carbridge", 0, 0 }
+};
+
+static const char *const CPVN_OPEN_APP_VERBS[] = {
+    "chuyen sang", "chuyển sang",
+    "chuyen qua", "chuyển qua",
+    "mo", "mở",
+    "bat", "bật",
+    "vao", "vào"
+};
+
+static const char *const CPVN_OPEN_APP_INFIX_POLITE[] = {
+    "giup minh", "giúp mình",
+    "gium minh", "giùm mình",
+    "giup anh", "giúp anh",
+    "giup toi", "giúp tôi",
+    "gium anh", "giùm anh",
+    "gium toi", "giùm tôi",
+    "cho minh", "cho mình",
+    "ho anh", "hộ anh",
+    "ho toi", "hộ tôi",
+    "cho anh",
+    "cho toi", "cho tôi"
+};
+
+static const char *const CPVN_VOLUME_SET_PREFIXES[] = {
+    "tang am luong len", "tăng âm lượng lên",
+    "giam am luong xuong", "giảm âm lượng xuống",
+    "ha am luong xuong", "hạ âm lượng xuống",
+    "am luong muc", "âm lượng mức",
+    "dat am luong", "đặt âm lượng",
+    "chinh am luong", "chỉnh âm lượng",
+    "de am luong", "để âm lượng",
+    "mo am luong", "mở âm lượng",
+    "am luong", "âm lượng",
+    "volume"
 };
 
 /*
  * Prefix-match rules (must be followed by space and non-empty query).
- * ORDER MATTERS: "mo youtube music" / "phat youtube music" MUST precede
- * "mo youtube" so YouTube Music requests are not misclassified as YouTube video.
+ * ORDER MATTERS: YTM before YT, long multi-word prefixes before short ones,
+ * verb-less music starters after explicit navigation/music prefixes.
  */
-static const cpvn_rule_t CPVN_PREFIX_RULES[] = {
+static const cpvn_prefix_rule_t CPVN_PREFIX_RULES[] = {
     /* YouTube Music explicit prefixes (checked BEFORE generic YouTube!) */
-    { "mo youtube music", CPVN_INTENT_PLAY_YTMUSIC },
-    { "mở youtube music", CPVN_INTENT_PLAY_YTMUSIC },
-    { "phat youtube music", CPVN_INTENT_PLAY_YTMUSIC },
-    { "phát youtube music", CPVN_INTENT_PLAY_YTMUSIC },
+    { "mo youtube music", 0, CPVN_INTENT_PLAY_YTMUSIC },
+    { "mở youtube music", 0, CPVN_INTENT_PLAY_YTMUSIC },
+    { "phat youtube music", 0, CPVN_INTENT_PLAY_YTMUSIC },
+    { "phát youtube music", 0, CPVN_INTENT_PLAY_YTMUSIC },
+    { "bat youtube music", 0, CPVN_INTENT_PLAY_YTMUSIC },
+    { "bật youtube music", 0, CPVN_INTENT_PLAY_YTMUSIC },
+    { "nghe youtube music", 0, CPVN_INTENT_PLAY_YTMUSIC },
+    { "tim youtube music", 0, CPVN_INTENT_PLAY_YTMUSIC },
+    { "tìm youtube music", 0, CPVN_INTENT_PLAY_YTMUSIC },
     /* YouTube video prefixes */
-    { "mo youtube", CPVN_INTENT_PLAY_YOUTUBE },
-    { "mở youtube", CPVN_INTENT_PLAY_YOUTUBE },
-    { "xem youtube", CPVN_INTENT_PLAY_YOUTUBE },
-    { "tim youtube", CPVN_INTENT_PLAY_YOUTUBE },
-    { "tìm youtube", CPVN_INTENT_PLAY_YOUTUBE },
-    /* Navigation prefixes */
-    { "chi duong toi", CPVN_INTENT_NAVIGATE },
-    { "chi duong den", CPVN_INTENT_NAVIGATE },
-    { "chỉ đường tới", CPVN_INTENT_NAVIGATE },
-    { "chỉ đường đến", CPVN_INTENT_NAVIGATE },
-    { "chi toi toi", CPVN_INTENT_NAVIGATE },
-    { "chi toi den", CPVN_INTENT_NAVIGATE },
-    { "chỉ tôi tới", CPVN_INTENT_NAVIGATE },
-    { "chỉ tôi đến", CPVN_INTENT_NAVIGATE },
-    { "dan duong toi", CPVN_INTENT_NAVIGATE },
-    { "dan duong den", CPVN_INTENT_NAVIGATE },
-    { "dẫn đường tới", CPVN_INTENT_NAVIGATE },
-    { "dẫn đường đến", CPVN_INTENT_NAVIGATE },
-    { "dan toi toi", CPVN_INTENT_NAVIGATE },
-    { "dan toi den", CPVN_INTENT_NAVIGATE },
-    { "dẫn tôi tới", CPVN_INTENT_NAVIGATE },
-    { "dẫn tôi đến", CPVN_INTENT_NAVIGATE },
-    { "tim duong toi", CPVN_INTENT_NAVIGATE },
-    { "tim duong den", CPVN_INTENT_NAVIGATE },
-    { "tìm đường tới", CPVN_INTENT_NAVIGATE },
-    { "tìm đường đến", CPVN_INTENT_NAVIGATE },
-    { "dua toi den", CPVN_INTENT_NAVIGATE },
-    { "đưa tôi đến", CPVN_INTENT_NAVIGATE },
-    { "di toi", CPVN_INTENT_NAVIGATE },
-    { "di den", CPVN_INTENT_NAVIGATE },
-    { "đi tới", CPVN_INTENT_NAVIGATE },
-    { "đi đến", CPVN_INTENT_NAVIGATE },
-    { "di ve", CPVN_INTENT_NAVIGATE },
-    { "đi về", CPVN_INTENT_NAVIGATE },
-    /* YouTube Music song/music prefixes — LONGEST-MATCH FIRST (bare "bat nhac" stays MEDIA_PLAY via exact rules) */
+    { "mo youtube", 0, CPVN_INTENT_PLAY_YOUTUBE },
+    { "mở youtube", 0, CPVN_INTENT_PLAY_YOUTUBE },
+    { "bat youtube", 0, CPVN_INTENT_PLAY_YOUTUBE },
+    { "bật youtube", 0, CPVN_INTENT_PLAY_YOUTUBE },
+    { "xem youtube", 0, CPVN_INTENT_PLAY_YOUTUBE },
+    { "tim youtube", 0, CPVN_INTENT_PLAY_YOUTUBE },
+    { "tìm youtube", 0, CPVN_INTENT_PLAY_YOUTUBE },
+    { "xem video", 0, CPVN_INTENT_PLAY_YOUTUBE },
+    { "mo video", 0, CPVN_INTENT_PLAY_YOUTUBE },
+    { "mở video", 0, CPVN_INTENT_PLAY_YOUTUBE },
+    { "phat video", 0, CPVN_INTENT_PLAY_YOUTUBE },
+    { "phát video", 0, CPVN_INTENT_PLAY_YOUTUBE },
+    { "youtube", 0, CPVN_INTENT_PLAY_YOUTUBE },
+    /* Navigation prefixes (longest-first) */
+    { "mo google maps toi", 0, CPVN_INTENT_NAVIGATE },
+    { "mo google maps den", 0, CPVN_INTENT_NAVIGATE },
+    { "mở google maps tới", 0, CPVN_INTENT_NAVIGATE },
+    { "mở google maps đến", 0, CPVN_INTENT_NAVIGATE },
+    { "mo ban do toi", 0, CPVN_INTENT_NAVIGATE },
+    { "mo ban do den", 0, CPVN_INTENT_NAVIGATE },
+    { "mở bản đồ tới", 0, CPVN_INTENT_NAVIGATE },
+    { "mở bản đồ đến", 0, CPVN_INTENT_NAVIGATE },
+    { "google maps toi", 0, CPVN_INTENT_NAVIGATE },
+    { "google maps den", 0, CPVN_INTENT_NAVIGATE },
+    { "google maps tới", 0, CPVN_INTENT_NAVIGATE },
+    { "google maps đến", 0, CPVN_INTENT_NAVIGATE },
+    { "dieu huong toi", 0, CPVN_INTENT_NAVIGATE },
+    { "dieu huong den", 0, CPVN_INTENT_NAVIGATE },
+    { "điều hướng tới", 0, CPVN_INTENT_NAVIGATE },
+    { "điều hướng đến", 0, CPVN_INTENT_NAVIGATE },
+    { "chi duong xuong", 0, CPVN_INTENT_NAVIGATE },
+    { "chỉ đường xuống", 0, CPVN_INTENT_NAVIGATE },
+    { "dan duong xuong", 0, CPVN_INTENT_NAVIGATE },
+    { "dẫn đường xuống", 0, CPVN_INTENT_NAVIGATE },
+    { "chi duong toi", 0, CPVN_INTENT_NAVIGATE },
+    { "chi duong den", 0, CPVN_INTENT_NAVIGATE },
+    { "chỉ đường tới", 0, CPVN_INTENT_NAVIGATE },
+    { "chỉ đường đến", 0, CPVN_INTENT_NAVIGATE },
+    { "chi duong vao", 0, CPVN_INTENT_NAVIGATE },
+    { "chỉ đường vào", 0, CPVN_INTENT_NAVIGATE },
+    { "chi duong len", 0, CPVN_INTENT_NAVIGATE },
+    { "chỉ đường lên", 0, CPVN_INTENT_NAVIGATE },
+    { "chi duong ra", 0, CPVN_INTENT_NAVIGATE },
+    { "chỉ đường ra", 0, CPVN_INTENT_NAVIGATE },
+    { "chi duong ve", 0, CPVN_INTENT_NAVIGATE },
+    { "chỉ đường về", 0, CPVN_INTENT_NAVIGATE },
+    { "chi toi toi", 0, CPVN_INTENT_NAVIGATE },
+    { "chi toi den", 0, CPVN_INTENT_NAVIGATE },
+    { "chỉ tôi tới", 0, CPVN_INTENT_NAVIGATE },
+    { "chỉ tôi đến", 0, CPVN_INTENT_NAVIGATE },
+    { "dan duong toi", 0, CPVN_INTENT_NAVIGATE },
+    { "dan duong den", 0, CPVN_INTENT_NAVIGATE },
+    { "dẫn đường tới", 0, CPVN_INTENT_NAVIGATE },
+    { "dẫn đường đến", 0, CPVN_INTENT_NAVIGATE },
+    { "dan duong len", 0, CPVN_INTENT_NAVIGATE },
+    { "dẫn đường lên", 0, CPVN_INTENT_NAVIGATE },
+    { "dan duong ra", 0, CPVN_INTENT_NAVIGATE },
+    { "dẫn đường ra", 0, CPVN_INTENT_NAVIGATE },
+    { "dan duong ve", 0, CPVN_INTENT_NAVIGATE },
+    { "dẫn đường về", 0, CPVN_INTENT_NAVIGATE },
+    { "dan toi toi", 0, CPVN_INTENT_NAVIGATE },
+    { "dan toi den", 0, CPVN_INTENT_NAVIGATE },
+    { "dẫn tôi tới", 0, CPVN_INTENT_NAVIGATE },
+    { "dẫn tôi đến", 0, CPVN_INTENT_NAVIGATE },
+    { "dan toi ve", 0, CPVN_INTENT_NAVIGATE },
+    { "dẫn tôi về", 0, CPVN_INTENT_NAVIGATE },
+    { "dan anh den", 0, CPVN_INTENT_NAVIGATE },
+    { "dẫn anh đến", 0, CPVN_INTENT_NAVIGATE },
+    { "dan anh toi", 0, CPVN_INTENT_NAVIGATE },
+    { "dẫn anh tới", 0, CPVN_INTENT_NAVIGATE },
+    { "dan anh ve", 0, CPVN_INTENT_NAVIGATE },
+    { "dẫn anh về", 0, CPVN_INTENT_NAVIGATE },
+    { "dua anh den", 0, CPVN_INTENT_NAVIGATE },
+    { "đưa anh đến", 0, CPVN_INTENT_NAVIGATE },
+    { "dua anh toi", 0, CPVN_INTENT_NAVIGATE },
+    { "đưa anh tới", 0, CPVN_INTENT_NAVIGATE },
+    { "dua anh ve", 0, CPVN_INTENT_NAVIGATE },
+    { "đưa anh về", 0, CPVN_INTENT_NAVIGATE },
+    { "dua toi toi", 0, CPVN_INTENT_NAVIGATE },
+    { "đưa tôi tới", 0, CPVN_INTENT_NAVIGATE },
+    { "dua toi den", 0, CPVN_INTENT_NAVIGATE },
+    { "đưa tôi đến", 0, CPVN_INTENT_NAVIGATE },
+    { "dua toi ve", 0, CPVN_INTENT_NAVIGATE },
+    { "đưa tôi về", 0, CPVN_INTENT_NAVIGATE },
+    { "tim duong toi", 0, CPVN_INTENT_NAVIGATE },
+    { "tim duong den", 0, CPVN_INTENT_NAVIGATE },
+    { "tìm đường tới", 0, CPVN_INTENT_NAVIGATE },
+    { "tìm đường đến", 0, CPVN_INTENT_NAVIGATE },
+    { "lai xe toi", 0, CPVN_INTENT_NAVIGATE },
+    { "lái xe tới", 0, CPVN_INTENT_NAVIGATE },
+    { "lai xe den", 0, CPVN_INTENT_NAVIGATE },
+    { "lái xe đến", 0, CPVN_INTENT_NAVIGATE },
+    { "lai xe ve", 0, CPVN_INTENT_NAVIGATE },
+    { "lái xe về", 0, CPVN_INTENT_NAVIGATE },
+    { "di xuong", 0, CPVN_INTENT_NAVIGATE },
+    { "đi xuống", 0, CPVN_INTENT_NAVIGATE },
+    { "di sang", 0, CPVN_INTENT_NAVIGATE },
+    { "đi sang", 0, CPVN_INTENT_NAVIGATE },
+    { "di qua", 0, CPVN_INTENT_NAVIGATE },
+    { "đi qua", 0, CPVN_INTENT_NAVIGATE },
+    { "di vao", 0, CPVN_INTENT_NAVIGATE },
+    { "đi vào", 0, CPVN_INTENT_NAVIGATE },
+    { "di len", 0, CPVN_INTENT_NAVIGATE },
+    { "đi lên", 0, CPVN_INTENT_NAVIGATE },
+    { "di ra", 0, CPVN_INTENT_NAVIGATE },
+    { "đi ra", 0, CPVN_INTENT_NAVIGATE },
+    { "di toi", 0, CPVN_INTENT_NAVIGATE },
+    { "đi tới", 0, CPVN_INTENT_NAVIGATE },
+    { "di den", 0, CPVN_INTENT_NAVIGATE },
+    { "đi đến", 0, CPVN_INTENT_NAVIGATE },
+    { "di ve", 0, CPVN_INTENT_NAVIGATE },
+    { "đi về", 0, CPVN_INTENT_NAVIGATE },
+    { "chay toi", 0, CPVN_INTENT_NAVIGATE },
+    { "chạy tới", 0, CPVN_INTENT_NAVIGATE },
+    { "chay den", 0, CPVN_INTENT_NAVIGATE },
+    { "chạy đến", 0, CPVN_INTENT_NAVIGATE },
+    { "chay ve", 0, CPVN_INTENT_NAVIGATE },
+    { "chạy về", 0, CPVN_INTENT_NAVIGATE },
+    { "ghe qua", 0, CPVN_INTENT_NAVIGATE },
+    { "ghé qua", 0, CPVN_INTENT_NAVIGATE },
+    { "ghe toi", 0, CPVN_INTENT_NAVIGATE },
+    { "ghé tới", 0, CPVN_INTENT_NAVIGATE },
+    { "ghe den", 0, CPVN_INTENT_NAVIGATE },
+    { "ghé đến", 0, CPVN_INTENT_NAVIGATE },
+    { "dieu huong", 0, CPVN_INTENT_NAVIGATE },
+    { "điều hướng", 0, CPVN_INTENT_NAVIGATE },
+    { "chi duong", 0, CPVN_INTENT_NAVIGATE },
+    { "chỉ đường", 0, CPVN_INTENT_NAVIGATE },
+    { "dan duong", 0, CPVN_INTENT_NAVIGATE },
+    { "dẫn đường", 0, CPVN_INTENT_NAVIGATE },
+    { "tim duong", 0, CPVN_INTENT_NAVIGATE },
+    { "tìm đường", 0, CPVN_INTENT_NAVIGATE },
+    { "dua ve", 0, CPVN_INTENT_NAVIGATE },
+    { "đưa về", 0, CPVN_INTENT_NAVIGATE },
+    { "dan ve", 0, CPVN_INTENT_NAVIGATE },
+    { "dẫn về", 0, CPVN_INTENT_NAVIGATE },
+    { "toi", 0, CPVN_INTENT_NAVIGATE },
+    { "tới", 0, CPVN_INTENT_NAVIGATE },
+    { "den", 0, CPVN_INTENT_NAVIGATE },
+    { "đến", 0, CPVN_INTENT_NAVIGATE },
+    { "ve", 0, CPVN_INTENT_NAVIGATE },
+    { "về", 0, CPVN_INTENT_NAVIGATE },
+    /* YouTube Music song/music prefixes — LONGEST-MATCH FIRST */
     /* 5-word */
-    { "cho toi nghe bai hat", CPVN_INTENT_PLAY_YTMUSIC },
-    { "cho tôi nghe bài hát", CPVN_INTENT_PLAY_YTMUSIC },
-    { "mo cho toi bai hat", CPVN_INTENT_PLAY_YTMUSIC },
-    { "mở cho tôi bài hát", CPVN_INTENT_PLAY_YTMUSIC },
-    { "phat cho toi bai hat", CPVN_INTENT_PLAY_YTMUSIC },
-    { "phát cho tôi bài hát", CPVN_INTENT_PLAY_YTMUSIC },
+    { "cho toi nghe bai hat", 0, CPVN_INTENT_PLAY_YTMUSIC },
+    { "cho tôi nghe bài hát", 0, CPVN_INTENT_PLAY_YTMUSIC },
+    { "mo cho toi bai hat", 0, CPVN_INTENT_PLAY_YTMUSIC },
+    { "mở cho tôi bài hát", 0, CPVN_INTENT_PLAY_YTMUSIC },
+    { "mo cho anh bai hat", 0, CPVN_INTENT_PLAY_YTMUSIC },
+    { "mở cho anh bài hát", 0, CPVN_INTENT_PLAY_YTMUSIC },
+    { "mo giup anh bai hat", 0, CPVN_INTENT_PLAY_YTMUSIC },
+    { "mở giúp anh bài hát", 0, CPVN_INTENT_PLAY_YTMUSIC },
+    { "mo giup toi bai hat", 0, CPVN_INTENT_PLAY_YTMUSIC },
+    { "mở giúp tôi bài hát", 0, CPVN_INTENT_PLAY_YTMUSIC },
+    { "mo gium anh bai hat", 0, CPVN_INTENT_PLAY_YTMUSIC },
+    { "mở giùm anh bài hát", 0, CPVN_INTENT_PLAY_YTMUSIC },
+    { "mo ho anh bai hat", 0, CPVN_INTENT_PLAY_YTMUSIC },
+    { "mở hộ anh bài hát", 0, CPVN_INTENT_PLAY_YTMUSIC },
+    { "phat cho toi bai hat", 0, CPVN_INTENT_PLAY_YTMUSIC },
+    { "phát cho tôi bài hát", 0, CPVN_INTENT_PLAY_YTMUSIC },
     /* 4-word */
-    { "cho toi nghe bai", CPVN_INTENT_PLAY_YTMUSIC },
-    { "cho tôi nghe bài", CPVN_INTENT_PLAY_YTMUSIC },
-    { "cho toi nghe nhac", CPVN_INTENT_PLAY_YTMUSIC },
-    { "cho tôi nghe nhạc", CPVN_INTENT_PLAY_YTMUSIC },
-    { "cho nghe bai hat", CPVN_INTENT_PLAY_YTMUSIC },
-    { "cho nghe bài hát", CPVN_INTENT_PLAY_YTMUSIC },
-    { "mo cho toi bai", CPVN_INTENT_PLAY_YTMUSIC },
-    { "mở cho tôi bài", CPVN_INTENT_PLAY_YTMUSIC },
-    { "mo cho toi nhac", CPVN_INTENT_PLAY_YTMUSIC },
-    { "mở cho tôi nhạc", CPVN_INTENT_PLAY_YTMUSIC },
-    { "mo giup bai hat", CPVN_INTENT_PLAY_YTMUSIC },
-    { "mở giúp bài hát", CPVN_INTENT_PLAY_YTMUSIC },
-    { "phat cho toi bai", CPVN_INTENT_PLAY_YTMUSIC },
-    { "phát cho tôi bài", CPVN_INTENT_PLAY_YTMUSIC },
-    { "phat cho toi nhac", CPVN_INTENT_PLAY_YTMUSIC },
-    { "phát cho tôi nhạc", CPVN_INTENT_PLAY_YTMUSIC },
-    { "bat cho toi nhac", CPVN_INTENT_PLAY_YTMUSIC },
-    { "bật cho tôi nhạc", CPVN_INTENT_PLAY_YTMUSIC },
-    { "bat cho toi bai", CPVN_INTENT_PLAY_YTMUSIC },
-    { "bật cho tôi bài", CPVN_INTENT_PLAY_YTMUSIC },
+    { "cho toi nghe bai", 0, CPVN_INTENT_PLAY_YTMUSIC },
+    { "cho tôi nghe bài", 0, CPVN_INTENT_PLAY_YTMUSIC },
+    { "cho toi nghe nhac", 1, CPVN_INTENT_PLAY_YTMUSIC },
+    { "cho tôi nghe nhạc", 1, CPVN_INTENT_PLAY_YTMUSIC },
+    { "cho nghe bai hat", 0, CPVN_INTENT_PLAY_YTMUSIC },
+    { "cho nghe bài hát", 0, CPVN_INTENT_PLAY_YTMUSIC },
+    { "mo cho toi bai", 0, CPVN_INTENT_PLAY_YTMUSIC },
+    { "mở cho tôi bài", 0, CPVN_INTENT_PLAY_YTMUSIC },
+    { "mo cho toi nhac", 1, CPVN_INTENT_PLAY_YTMUSIC },
+    { "mở cho tôi nhạc", 1, CPVN_INTENT_PLAY_YTMUSIC },
+    { "mo cho anh bai", 0, CPVN_INTENT_PLAY_YTMUSIC },
+    { "mở cho anh bài", 0, CPVN_INTENT_PLAY_YTMUSIC },
+    { "mo cho anh nhac", 1, CPVN_INTENT_PLAY_YTMUSIC },
+    { "mở cho anh nhạc", 1, CPVN_INTENT_PLAY_YTMUSIC },
+    { "mo giup anh bai", 0, CPVN_INTENT_PLAY_YTMUSIC },
+    { "mở giúp anh bài", 0, CPVN_INTENT_PLAY_YTMUSIC },
+    { "mo giup anh nhac", 1, CPVN_INTENT_PLAY_YTMUSIC },
+    { "mở giúp anh nhạc", 1, CPVN_INTENT_PLAY_YTMUSIC },
+    { "mo giup toi bai", 0, CPVN_INTENT_PLAY_YTMUSIC },
+    { "mở giúp tôi bài", 0, CPVN_INTENT_PLAY_YTMUSIC },
+    { "mo giup toi nhac", 1, CPVN_INTENT_PLAY_YTMUSIC },
+    { "mở giúp tôi nhạc", 1, CPVN_INTENT_PLAY_YTMUSIC },
+    { "mo gium anh bai", 0, CPVN_INTENT_PLAY_YTMUSIC },
+    { "mở giùm anh bài", 0, CPVN_INTENT_PLAY_YTMUSIC },
+    { "mo gium anh nhac", 1, CPVN_INTENT_PLAY_YTMUSIC },
+    { "mở giùm anh nhạc", 1, CPVN_INTENT_PLAY_YTMUSIC },
+    { "mo ho anh bai", 0, CPVN_INTENT_PLAY_YTMUSIC },
+    { "mở hộ anh bài", 0, CPVN_INTENT_PLAY_YTMUSIC },
+    { "mo ho anh nhac", 1, CPVN_INTENT_PLAY_YTMUSIC },
+    { "mở hộ anh nhạc", 1, CPVN_INTENT_PLAY_YTMUSIC },
+    { "mo giup bai hat", 0, CPVN_INTENT_PLAY_YTMUSIC },
+    { "mở giúp bài hát", 0, CPVN_INTENT_PLAY_YTMUSIC },
+    { "bat giup bai hat", 0, CPVN_INTENT_PLAY_YTMUSIC },
+    { "bật giúp bài hát", 0, CPVN_INTENT_PLAY_YTMUSIC },
+    { "bat gium bai hat", 0, CPVN_INTENT_PLAY_YTMUSIC },
+    { "bật giùm bài hát", 0, CPVN_INTENT_PLAY_YTMUSIC },
+    { "phat giup bai hat", 0, CPVN_INTENT_PLAY_YTMUSIC },
+    { "phát giúp bài hát", 0, CPVN_INTENT_PLAY_YTMUSIC },
+    { "phat gium bai hat", 0, CPVN_INTENT_PLAY_YTMUSIC },
+    { "phát giùm bài hát", 0, CPVN_INTENT_PLAY_YTMUSIC },
+    { "phat cho toi bai", 0, CPVN_INTENT_PLAY_YTMUSIC },
+    { "phát cho tôi bài", 0, CPVN_INTENT_PLAY_YTMUSIC },
+    { "phat cho toi nhac", 1, CPVN_INTENT_PLAY_YTMUSIC },
+    { "phát cho tôi nhạc", 1, CPVN_INTENT_PLAY_YTMUSIC },
+    { "bat cho toi nhac", 1, CPVN_INTENT_PLAY_YTMUSIC },
+    { "bật cho tôi nhạc", 1, CPVN_INTENT_PLAY_YTMUSIC },
+    { "bat cho toi bai", 0, CPVN_INTENT_PLAY_YTMUSIC },
+    { "bật cho tôi bài", 0, CPVN_INTENT_PLAY_YTMUSIC },
     /* 3-word */
-    { "cho toi nghe", CPVN_INTENT_PLAY_YTMUSIC },
-    { "cho tôi nghe", CPVN_INTENT_PLAY_YTMUSIC },
-    { "cho nghe bai", CPVN_INTENT_PLAY_YTMUSIC },
-    { "cho nghe bài", CPVN_INTENT_PLAY_YTMUSIC },
-    { "cho nghe nhac", CPVN_INTENT_PLAY_YTMUSIC },
-    { "cho nghe nhạc", CPVN_INTENT_PLAY_YTMUSIC },
-    { "mo giup bai", CPVN_INTENT_PLAY_YTMUSIC },
-    { "mở giúp bài", CPVN_INTENT_PLAY_YTMUSIC },
-    { "mo giup nhac", CPVN_INTENT_PLAY_YTMUSIC },
-    { "mở giúp nhạc", CPVN_INTENT_PLAY_YTMUSIC },
-    { "mo bai hat", CPVN_INTENT_PLAY_YTMUSIC },
-    { "mở bài hát", CPVN_INTENT_PLAY_YTMUSIC },
-    { "phat bai hat", CPVN_INTENT_PLAY_YTMUSIC },
-    { "phát bài hát", CPVN_INTENT_PLAY_YTMUSIC },
-    { "nghe bai hat", CPVN_INTENT_PLAY_YTMUSIC },
-    { "nghe bài hát", CPVN_INTENT_PLAY_YTMUSIC },
-    { "bat bai hat", CPVN_INTENT_PLAY_YTMUSIC },
-    { "bật bài hát", CPVN_INTENT_PLAY_YTMUSIC },
-    { "mo ca khuc", CPVN_INTENT_PLAY_YTMUSIC },
-    { "mở ca khúc", CPVN_INTENT_PLAY_YTMUSIC },
-    { "phat ca khuc", CPVN_INTENT_PLAY_YTMUSIC },
-    { "phát ca khúc", CPVN_INTENT_PLAY_YTMUSIC },
-    { "nghe ca khuc", CPVN_INTENT_PLAY_YTMUSIC },
-    { "nghe ca khúc", CPVN_INTENT_PLAY_YTMUSIC },
-    { "bat ca khuc", CPVN_INTENT_PLAY_YTMUSIC },
-    { "bật ca khúc", CPVN_INTENT_PLAY_YTMUSIC },
-    { "mo ban nhac", CPVN_INTENT_PLAY_YTMUSIC },
-    { "mở bản nhạc", CPVN_INTENT_PLAY_YTMUSIC },
-    { "phat ban nhac", CPVN_INTENT_PLAY_YTMUSIC },
-    { "phát bản nhạc", CPVN_INTENT_PLAY_YTMUSIC },
-    { "nghe ban nhac", CPVN_INTENT_PLAY_YTMUSIC },
-    { "nghe bản nhạc", CPVN_INTENT_PLAY_YTMUSIC },
-    { "bat ban nhac", CPVN_INTENT_PLAY_YTMUSIC },
-    { "bật bản nhạc", CPVN_INTENT_PLAY_YTMUSIC },
-    { "tim bai hat", CPVN_INTENT_PLAY_YTMUSIC },
-    { "tìm bài hát", CPVN_INTENT_PLAY_YTMUSIC },
+    { "cho toi nghe", 0, CPVN_INTENT_PLAY_YTMUSIC },
+    { "cho tôi nghe", 0, CPVN_INTENT_PLAY_YTMUSIC },
+    { "cho nghe bai", 0, CPVN_INTENT_PLAY_YTMUSIC },
+    { "cho nghe bài", 0, CPVN_INTENT_PLAY_YTMUSIC },
+    { "cho nghe nhac", 1, CPVN_INTENT_PLAY_YTMUSIC },
+    { "cho nghe nhạc", 1, CPVN_INTENT_PLAY_YTMUSIC },
+    { "mo giup anh", 0, CPVN_INTENT_PLAY_YTMUSIC },
+    { "mở giúp anh", 0, CPVN_INTENT_PLAY_YTMUSIC },
+    { "mo giup toi", 0, CPVN_INTENT_PLAY_YTMUSIC },
+    { "mở giúp tôi", 0, CPVN_INTENT_PLAY_YTMUSIC },
+    { "mo gium anh", 0, CPVN_INTENT_PLAY_YTMUSIC },
+    { "mở giùm anh", 0, CPVN_INTENT_PLAY_YTMUSIC },
+    { "mo ho anh", 0, CPVN_INTENT_PLAY_YTMUSIC },
+    { "mở hộ anh", 0, CPVN_INTENT_PLAY_YTMUSIC },
+    { "mo cho anh", 0, CPVN_INTENT_PLAY_YTMUSIC },
+    { "mở cho anh", 0, CPVN_INTENT_PLAY_YTMUSIC },
+    { "mo giup bai", 0, CPVN_INTENT_PLAY_YTMUSIC },
+    { "mở giúp bài", 0, CPVN_INTENT_PLAY_YTMUSIC },
+    { "mo giup nhac", 1, CPVN_INTENT_PLAY_YTMUSIC },
+    { "mở giúp nhạc", 1, CPVN_INTENT_PLAY_YTMUSIC },
+    { "bat giup bai", 0, CPVN_INTENT_PLAY_YTMUSIC },
+    { "bật giúp bài", 0, CPVN_INTENT_PLAY_YTMUSIC },
+    { "bat giup nhac", 1, CPVN_INTENT_PLAY_YTMUSIC },
+    { "bật giúp nhạc", 1, CPVN_INTENT_PLAY_YTMUSIC },
+    { "bat gium bai", 0, CPVN_INTENT_PLAY_YTMUSIC },
+    { "bật giùm bài", 0, CPVN_INTENT_PLAY_YTMUSIC },
+    { "bat gium nhac", 1, CPVN_INTENT_PLAY_YTMUSIC },
+    { "bật giùm nhạc", 1, CPVN_INTENT_PLAY_YTMUSIC },
+    { "phat giup bai", 0, CPVN_INTENT_PLAY_YTMUSIC },
+    { "phát giúp bài", 0, CPVN_INTENT_PLAY_YTMUSIC },
+    { "phat giup nhac", 1, CPVN_INTENT_PLAY_YTMUSIC },
+    { "phát giúp nhạc", 1, CPVN_INTENT_PLAY_YTMUSIC },
+    { "phat gium bai", 0, CPVN_INTENT_PLAY_YTMUSIC },
+    { "phát giùm bài", 0, CPVN_INTENT_PLAY_YTMUSIC },
+    { "phat gium nhac", 1, CPVN_INTENT_PLAY_YTMUSIC },
+    { "phát giùm nhạc", 1, CPVN_INTENT_PLAY_YTMUSIC },
+    { "mo bai hat", 0, CPVN_INTENT_PLAY_YTMUSIC },
+    { "mở bài hát", 0, CPVN_INTENT_PLAY_YTMUSIC },
+    { "phat bai hat", 0, CPVN_INTENT_PLAY_YTMUSIC },
+    { "phát bài hát", 0, CPVN_INTENT_PLAY_YTMUSIC },
+    { "nghe bai hat", 0, CPVN_INTENT_PLAY_YTMUSIC },
+    { "nghe bài hát", 0, CPVN_INTENT_PLAY_YTMUSIC },
+    { "bat bai hat", 0, CPVN_INTENT_PLAY_YTMUSIC },
+    { "bật bài hát", 0, CPVN_INTENT_PLAY_YTMUSIC },
+    { "mo ca khuc", 0, CPVN_INTENT_PLAY_YTMUSIC },
+    { "mở ca khúc", 0, CPVN_INTENT_PLAY_YTMUSIC },
+    { "phat ca khuc", 0, CPVN_INTENT_PLAY_YTMUSIC },
+    { "phát ca khúc", 0, CPVN_INTENT_PLAY_YTMUSIC },
+    { "nghe ca khuc", 0, CPVN_INTENT_PLAY_YTMUSIC },
+    { "nghe ca khúc", 0, CPVN_INTENT_PLAY_YTMUSIC },
+    { "bat ca khuc", 0, CPVN_INTENT_PLAY_YTMUSIC },
+    { "bật ca khúc", 0, CPVN_INTENT_PLAY_YTMUSIC },
+    { "mo ban nhac", 0, CPVN_INTENT_PLAY_YTMUSIC },
+    { "mở bản nhạc", 0, CPVN_INTENT_PLAY_YTMUSIC },
+    { "phat ban nhac", 0, CPVN_INTENT_PLAY_YTMUSIC },
+    { "phát bản nhạc", 0, CPVN_INTENT_PLAY_YTMUSIC },
+    { "nghe ban nhac", 0, CPVN_INTENT_PLAY_YTMUSIC },
+    { "nghe bản nhạc", 0, CPVN_INTENT_PLAY_YTMUSIC },
+    { "bat ban nhac", 0, CPVN_INTENT_PLAY_YTMUSIC },
+    { "bật bản nhạc", 0, CPVN_INTENT_PLAY_YTMUSIC },
+    { "tim bai hat", 0, CPVN_INTENT_PLAY_YTMUSIC },
+    { "tìm bài hát", 0, CPVN_INTENT_PLAY_YTMUSIC },
+    { "tim ca khuc", 0, CPVN_INTENT_PLAY_YTMUSIC },
+    { "tìm ca khúc", 0, CPVN_INTENT_PLAY_YTMUSIC },
     /* 2-word */
-    { "cho nghe", CPVN_INTENT_PLAY_YTMUSIC },
-    { "mo bai", CPVN_INTENT_PLAY_YTMUSIC },
-    { "mở bài", CPVN_INTENT_PLAY_YTMUSIC },
-    { "phat bai", CPVN_INTENT_PLAY_YTMUSIC },
-    { "phát bài", CPVN_INTENT_PLAY_YTMUSIC },
-    { "nghe bai", CPVN_INTENT_PLAY_YTMUSIC },
-    { "nghe bài", CPVN_INTENT_PLAY_YTMUSIC },
-    { "bat bai", CPVN_INTENT_PLAY_YTMUSIC },
-    { "bật bài", CPVN_INTENT_PLAY_YTMUSIC },
-    { "mo nhac", CPVN_INTENT_PLAY_YTMUSIC },
-    { "mở nhạc", CPVN_INTENT_PLAY_YTMUSIC },
-    { "phat nhac", CPVN_INTENT_PLAY_YTMUSIC },
-    { "phát nhạc", CPVN_INTENT_PLAY_YTMUSIC },
-    { "nghe nhac", CPVN_INTENT_PLAY_YTMUSIC },
-    { "nghe nhạc", CPVN_INTENT_PLAY_YTMUSIC },
-    { "bat nhac", CPVN_INTENT_PLAY_YTMUSIC },
-    { "bật nhạc", CPVN_INTENT_PLAY_YTMUSIC },
-    { "tim bai", CPVN_INTENT_PLAY_YTMUSIC },
-    { "tìm bài", CPVN_INTENT_PLAY_YTMUSIC },
-    { "tim nhac", CPVN_INTENT_PLAY_YTMUSIC },
-    { "tìm nhạc", CPVN_INTENT_PLAY_YTMUSIC },
-    { "hat bai", CPVN_INTENT_PLAY_YTMUSIC },
-    { "hát bài", CPVN_INTENT_PLAY_YTMUSIC },
-    /* 1-word unambiguous prefixes (MUST be last; exact rules like "phat tiep" run earlier; bare "mo" intentionally excluded) */
-    { "phat", CPVN_INTENT_PLAY_YTMUSIC },
-    { "phát", CPVN_INTENT_PLAY_YTMUSIC },
-    { "nghe", CPVN_INTENT_PLAY_YTMUSIC }
+    { "cho nghe", 0, CPVN_INTENT_PLAY_YTMUSIC },
+    { "bat giup", 0, CPVN_INTENT_PLAY_YTMUSIC },
+    { "bật giúp", 0, CPVN_INTENT_PLAY_YTMUSIC },
+    { "bat gium", 0, CPVN_INTENT_PLAY_YTMUSIC },
+    { "bật giùm", 0, CPVN_INTENT_PLAY_YTMUSIC },
+    { "phat giup", 0, CPVN_INTENT_PLAY_YTMUSIC },
+    { "phát giúp", 0, CPVN_INTENT_PLAY_YTMUSIC },
+    { "phat gium", 0, CPVN_INTENT_PLAY_YTMUSIC },
+    { "phát giùm", 0, CPVN_INTENT_PLAY_YTMUSIC },
+    { "mo bai", 0, CPVN_INTENT_PLAY_YTMUSIC },
+    { "mở bài", 0, CPVN_INTENT_PLAY_YTMUSIC },
+    { "phat bai", 0, CPVN_INTENT_PLAY_YTMUSIC },
+    { "phát bài", 0, CPVN_INTENT_PLAY_YTMUSIC },
+    { "nghe bai", 0, CPVN_INTENT_PLAY_YTMUSIC },
+    { "nghe bài", 0, CPVN_INTENT_PLAY_YTMUSIC },
+    { "bat bai", 0, CPVN_INTENT_PLAY_YTMUSIC },
+    { "bật bài", 0, CPVN_INTENT_PLAY_YTMUSIC },
+    { "mo nhac", 1, CPVN_INTENT_PLAY_YTMUSIC },
+    { "mở nhạc", 1, CPVN_INTENT_PLAY_YTMUSIC },
+    { "phat nhac", 1, CPVN_INTENT_PLAY_YTMUSIC },
+    { "phát nhạc", 1, CPVN_INTENT_PLAY_YTMUSIC },
+    { "nghe nhac", 1, CPVN_INTENT_PLAY_YTMUSIC },
+    { "nghe nhạc", 1, CPVN_INTENT_PLAY_YTMUSIC },
+    { "bat nhac", 1, CPVN_INTENT_PLAY_YTMUSIC },
+    { "bật nhạc", 1, CPVN_INTENT_PLAY_YTMUSIC },
+    { "tim bai", 0, CPVN_INTENT_PLAY_YTMUSIC },
+    { "tìm bài", 0, CPVN_INTENT_PLAY_YTMUSIC },
+    { "tim nhac", 1, CPVN_INTENT_PLAY_YTMUSIC },
+    { "tìm nhạc", 1, CPVN_INTENT_PLAY_YTMUSIC },
+    { "hat bai", 0, CPVN_INTENT_PLAY_YTMUSIC },
+    { "hát bài", 0, CPVN_INTENT_PLAY_YTMUSIC },
+    /* Verb-less music starters (keep 'liên khúc'/'tuyển tập'/'album'/'playlist' in query via query_keep!) */
+    { "bai hat", 0, CPVN_INTENT_PLAY_YTMUSIC },
+    { "bài hát", 0, CPVN_INTENT_PLAY_YTMUSIC },
+    { "ca khuc", 0, CPVN_INTENT_PLAY_YTMUSIC },
+    { "ca khúc", 0, CPVN_INTENT_PLAY_YTMUSIC },
+    { "ban nhac", 0, CPVN_INTENT_PLAY_YTMUSIC },
+    { "bản nhạc", 0, CPVN_INTENT_PLAY_YTMUSIC },
+    /* 1-word unambiguous prefixes */
+    { "bai", 0, CPVN_INTENT_PLAY_YTMUSIC },
+    { "bài", 0, CPVN_INTENT_PLAY_YTMUSIC },
+    { "nhac", 1, CPVN_INTENT_PLAY_YTMUSIC },
+    { "nhạc", 1, CPVN_INTENT_PLAY_YTMUSIC },
+    { "phat", 0, CPVN_INTENT_PLAY_YTMUSIC },
+    { "phát", 0, CPVN_INTENT_PLAY_YTMUSIC },
+    { "nghe", 0, CPVN_INTENT_PLAY_YTMUSIC }
+};
+
+/* Collection starters where the keyword itself MUST be preserved in out->query */
+static const char *const CPVN_MUSIC_KEEP_PREFIXES[] = {
+    "lien khuc", "liên khúc",
+    "tuyen tap", "tuyển tập",
+    "album",
+    "playlist"
+};
+
+/* Genre/mood/style descriptors that trigger prepending 'nhạc ' when prefix ended with nhạc. */
+static const char *const CPVN_MUSIC_GENRES[] = {
+    "khong loi", "không lời",
+    "soi dong", "sôi động",
+    "tru tinh", "trữ tình",
+    "que huong", "quê hương",
+    "thieu nhi", "thiếu nhi",
+    "cach mang", "cách mạng",
+    "dan ca", "dân ca",
+    "lai xe", "lái xe",
+    "thu gian", "thư giãn",
+    "tap trung", "tập trung",
+    "au my", "âu mỹ",
+    "tieng anh", "tiếng anh",
+    "co dien", "cổ điển",
+    "giang sinh", "giáng sinh",
+    "ru ngu", "ru ngủ",
+    "khong gian", "không gian",
+    "vinahouse", "acoustic", "bolero", "ballad", "karaoke",
+    "guitar", "piano", "remix", "lofi", "lo-fi", "chill",
+    "tiktok", "thien", "thiền", "noel", "jazz", "rock",
+    "buon", "buồn", "vang", "vàng", "xuan", "xuân",
+    "song", "sống", "tre", "trẻ", "nhe", "nhẹ", "hoa", "hòa",
+    "han", "hàn", "xua", "xưa", "moi", "mới", "tet", "tết",
+    "mua", "mưa", "san", "sàn", "do", "đỏ", "cu", "cũ",
+    "vui", "hot", "edm", "pop", "bar", "8x", "9x"
+};
+
+/* Leading navigation fillers stripped from extracted query (if remainder is non-empty). */
+static const char *const CPVN_NAV_FILLERS[] = {
+    "dia chi", "địa chỉ",
+    "vi tri", "vị trí",
+    "noi", "nơi",
+    "den", "đến",
+    "toi", "tới",
+    "tai", "tại"
+};
+
+/* Driving POI keywords for nearby navigation detection. */
+static const char *const CPVN_POI_KEYWORDS[] = {
+    "trung tam thuong mai", "trung tâm thương mại",
+    "cua hang tien loi", "cửa hàng tiện lợi",
+    "tram dung nghi", "trạm dừng nghỉ",
+    "cho do xe", "chỗ đỗ xe",
+    "cho gui xe", "chỗ gửi xe",
+    "bai do xe", "bãi đỗ xe",
+    "bai gui xe", "bãi gửi xe",
+    "cho do xang", "chỗ đổ xăng",
+    "cay xang", "cây xăng",
+    "tram xang", "trạm xăng",
+    "do xang", "đổ xăng",
+    "tram sac", "trạm sạc",
+    "sac dien", "sạc điện",
+    "nha hang", "nhà hàng",
+    "quan com", "quán cơm",
+    "quan pho", "quán phở",
+    "quan bun", "quán bún",
+    "quan an", "quán ăn",
+    "tra sua", "trà sữa",
+    "ca phe", "cà phê",
+    "cafe",
+    "rua xe", "rửa xe",
+    "sua xe", "sửa xe",
+    "va lop", "vá lốp",
+    "lam lop", "làm lốp",
+    "gara",
+    "benh vien", "bệnh viện",
+    "phong kham", "phòng khám",
+    "nha thuoc", "nhà thuốc",
+    "hieu thuoc", "hiệu thuốc",
+    "ngan hang", "ngân hàng",
+    "atm",
+    "sieu thi", "siêu thị",
+    "khach san", "khách sạn",
+    "nha nghi", "nhà nghỉ",
+    "cong an", "công an",
+    "buu dien", "bưu điện",
+    "chợ"
+};
+
+static const char *const CPVN_POI_FIND_PREFIXES[] = {
+    "tim kiem", "tìm kiếm",
+    "tim cho", "tìm chỗ",
+    "tim", "tìm",
+    "kiem", "kiếm"
 };
 
 /* Leading filler words stripped from extracted music queries (longest-first, max 3 passes, non-empty remainder only). */
 static const char *const CPVN_MUSIC_FILLERS[] = {
-    "bai hat",
-    "bài hát",
-    "ca khuc",
-    "ca khúc",
-    "ca si",
-    "ca sĩ",
-    "giup toi",
-    "giúp tôi",
-    "cho toi",
-    "cho tôi",
-    "cua",
-    "của",
-    "bai",
-    "bài",
-    "nhac",
-    "nhạc"
+    "bai hat", "bài hát",
+    "ca khuc", "ca khúc",
+    "ban nhac", "bản nhạc",
+    "ca si", "ca sĩ",
+    "cua", "của",
+    "bai", "bài"
 };
 
-static void cpvn_clean_music_query(char *query) {
+/* Polite infixes stripped ONLY when immediately followed by bài/bài hát/nhạc/ca khúc/bản nhạc. */
+static const char *const CPVN_MUSIC_POLITE_BEFORE_NOUN[] = {
+    "giup minh", "giúp mình",
+    "gium minh", "giùm mình",
+    "giup anh", "giúp anh",
+    "giup toi", "giúp tôi",
+    "gium anh", "giùm anh",
+    "gium toi", "giùm tôi",
+    "ho anh", "hộ anh",
+    "ho toi", "hộ tôi",
+    "cho minh", "cho mình",
+    "cho anh",
+    "cho toi", "cho tôi"
+};
+
+static const char *const CPVN_MUSIC_NOUN_AFTER_POLITE[] = {
+    "bai hat", "bài hát",
+    "ca khuc", "ca khúc",
+    "ban nhac", "bản nhạc",
+    "bai", "bài",
+    "nhac", "nhạc"
+};
+
+static int cpvn_is_norm_boundary_byte(unsigned char c) {
+    return c == '\0' || c == ' ' || cpvn_is_ascii_trim_punct(c);
+}
+
+static int cpvn_starts_with_word(const char *norm, size_t norm_len, const char *phrase) {
+    size_t plen = strlen(phrase);
+    if (norm_len < plen) {
+        return 0;
+    }
+    if (strncmp(norm, phrase, plen) != 0) {
+        return 0;
+    }
+    return (norm_len == plen) || cpvn_is_norm_boundary_byte((unsigned char)norm[plen]);
+}
+
+static int cpvn_ends_with_word(const char *norm, size_t norm_len, const char *phrase, size_t *match_start_out) {
+    size_t plen = strlen(phrase);
+    size_t start;
+    if (norm_len < plen) {
+        return 0;
+    }
+    start = norm_len - plen;
+    if (strcmp(norm + start, phrase) != 0) {
+        return 0;
+    }
+    if (start > 0 && !cpvn_is_norm_boundary_byte((unsigned char)norm[start - 1])) {
+        return 0;
+    }
+    if (match_start_out) {
+        *match_start_out = start;
+    }
+    return 1;
+}
+
+static int cpvn_contains_word_phrase(const char *norm, size_t norm_len, const char *phrase) {
+    size_t plen = strlen(phrase);
+    size_t pos = 0;
+    while (pos + plen <= norm_len) {
+        const char *hit = strstr(norm + pos, phrase);
+        size_t idx;
+        int left_ok;
+        int right_ok;
+        if (hit == NULL) {
+            return 0;
+        }
+        idx = (size_t)(hit - norm);
+        left_ok = (idx == 0) || cpvn_is_norm_boundary_byte((unsigned char)norm[idx - 1]);
+        right_ok = (idx + plen == norm_len) || cpvn_is_norm_boundary_byte((unsigned char)norm[idx + plen]);
+        if (left_ok && right_ok) {
+            return 1;
+        }
+        pos = idx + 1;
+    }
+    return 0;
+}
+
+static int cpvn_strip_one_leading_list(char *buf, const char *const *list, size_t list_count) {
+    size_t len = strlen(buf);
+    size_t start;
+    size_t end;
+    char norm[CPVN_NORM_BUF_CAP];
+    size_t orig_end_map[CPVN_NORM_BUF_CAP];
+    int norm_len_i;
+    size_t norm_len;
+    size_t i;
+
+    cpvn_trim_bounds(buf, len, &start, &end);
+    if (start >= end || (end - start) >= CPVN_NORM_BUF_CAP) {
+        return 0;
+    }
+    norm_len_i = cpvn_normalize_with_map(buf + start, end - start, norm, orig_end_map, sizeof(norm));
+    if (norm_len_i <= 0) {
+        return 0;
+    }
+    norm_len = (size_t)norm_len_i;
+
+    for (i = 0; i < list_count; ++i) {
+        const char *p = list[i];
+        size_t plen = strlen(p);
+        if (norm_len > plen && strncmp(norm, p, plen) == 0 &&
+            cpvn_is_norm_boundary_byte((unsigned char)norm[plen])) {
+            size_t orig_after = orig_end_map[plen - 1];
+            size_t rem_start;
+            size_t rem_end;
+            if (orig_after >= (end - start)) {
+                continue;
+            }
+            cpvn_trim_bounds(buf + start + orig_after, (end - start) - orig_after, &rem_start, &rem_end);
+            if (rem_start < rem_end) {
+                size_t new_len = rem_end - rem_start;
+                memmove(buf, buf + start + orig_after + rem_start, new_len);
+                buf[new_len] = '\0';
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+
+static int cpvn_strip_one_trailing_list(char *buf, const char *const *list, size_t list_count) {
+    size_t len = strlen(buf);
+    size_t start;
+    size_t end;
+    char norm[CPVN_NORM_BUF_CAP];
+    size_t orig_end_map[CPVN_NORM_BUF_CAP];
+    int norm_len_i;
+    size_t norm_len;
+    size_t i;
+
+    cpvn_trim_bounds(buf, len, &start, &end);
+    if (start >= end || (end - start) >= CPVN_NORM_BUF_CAP) {
+        return 0;
+    }
+    norm_len_i = cpvn_normalize_with_map(buf + start, end - start, norm, orig_end_map, sizeof(norm));
+    if (norm_len_i <= 0) {
+        return 0;
+    }
+    norm_len = (size_t)norm_len_i;
+
+    for (i = 0; i < list_count; ++i) {
+        size_t match_start = 0;
+        if (cpvn_ends_with_word(norm, norm_len, list[i], &match_start) && match_start > 0) {
+            size_t orig_cut = orig_end_map[match_start - 1];
+            size_t rem_start;
+            size_t rem_end;
+            if (orig_cut == 0 || orig_cut > (end - start)) {
+                continue;
+            }
+            cpvn_trim_bounds(buf + start, orig_cut, &rem_start, &rem_end);
+            if (rem_start < rem_end) {
+                size_t new_len = rem_end - rem_start;
+                memmove(buf, buf + start + rem_start, new_len);
+                buf[new_len] = '\0';
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+
+static void cpvn_strip_leading_wrappers(char *buf) {
+    int pass;
+    for (pass = 0; pass < 4; ++pass) {
+        if (!cpvn_strip_one_leading_list(buf,
+                                         CPVN_LEADING_WRAPPERS,
+                                         sizeof(CPVN_LEADING_WRAPPERS) / sizeof(CPVN_LEADING_WRAPPERS[0]))) {
+            break;
+        }
+    }
+}
+
+static void cpvn_strip_music_trailing_and_platform(char *query, cpvn_intent_t *intent_inout) {
+    int pass;
+    int got_platform = 0;
+    for (pass = 0; pass < 4; ++pass) {
+        size_t len = strlen(query);
+        size_t start;
+        size_t end;
+        char norm[CPVN_NORM_BUF_CAP];
+        size_t orig_end_map[CPVN_NORM_BUF_CAP];
+        int norm_len_i;
+        size_t norm_len;
+        size_t i;
+        int changed = 0;
+
+        if (cpvn_strip_one_trailing_list(query,
+                                         CPVN_MUSIC_TRAILING,
+                                         sizeof(CPVN_MUSIC_TRAILING) / sizeof(CPVN_MUSIC_TRAILING[0]))) {
+            changed = 1;
+            continue;
+        }
+        if (got_platform) {
+            break;
+        }
+        cpvn_trim_bounds(query, len, &start, &end);
+        if (start >= end || (end - start) >= CPVN_NORM_BUF_CAP) {
+            break;
+        }
+        norm_len_i = cpvn_normalize_with_map(query + start, end - start, norm, orig_end_map, sizeof(norm));
+        if (norm_len_i <= 0) {
+            break;
+        }
+        norm_len = (size_t)norm_len_i;
+        for (i = 0; i < sizeof(CPVN_MUSIC_PLATFORM_SUFFIXES) / sizeof(CPVN_MUSIC_PLATFORM_SUFFIXES[0]); ++i) {
+            size_t match_start = 0;
+            if (cpvn_ends_with_word(norm, norm_len, CPVN_MUSIC_PLATFORM_SUFFIXES[i].phrase, &match_start) &&
+                match_start > 0) {
+                size_t orig_cut = orig_end_map[match_start - 1];
+                size_t rem_start;
+                size_t rem_end;
+                cpvn_trim_bounds(query + start, orig_cut, &rem_start, &rem_end);
+                if (rem_start < rem_end) {
+                    size_t new_len = rem_end - rem_start;
+                    memmove(query, query + start + rem_start, new_len);
+                    query[new_len] = '\0';
+                    if (intent_inout) {
+                        *intent_inout = CPVN_MUSIC_PLATFORM_SUFFIXES[i].intent;
+                    }
+                    got_platform = 1;
+                    changed = 1;
+                    break;
+                }
+            }
+        }
+        if (!changed) {
+            break;
+        }
+    }
+}
+
+static int cpvn_is_music_genre_query(const char *query) {
+    char norm[CPVN_MAX_QUERY_LEN];
+    size_t orig_end_map[CPVN_MAX_QUERY_LEN];
+    int nlen;
+    size_t i;
+    if (query == NULL || query[0] == '\0') {
+        return 0;
+    }
+    nlen = cpvn_normalize_with_map(query, strlen(query), norm, orig_end_map, sizeof(norm));
+    if (nlen <= 0) {
+        return 0;
+    }
+    for (i = 0; i < sizeof(CPVN_MUSIC_GENRES) / sizeof(CPVN_MUSIC_GENRES[0]); ++i) {
+        if (cpvn_starts_with_word(norm, (size_t)nlen, CPVN_MUSIC_GENRES[i])) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static void cpvn_clean_music_query(char *query, int prefix_ended_with_nhac) {
     int pass;
     for (pass = 0; pass < 3; ++pass) {
         size_t qlen = strlen(query);
@@ -490,6 +1535,41 @@ static void cpvn_clean_music_query(char *query) {
         }
         norm_len = (size_t)norm_len_i;
 
+        /* Strip polite phrases ONLY when immediately followed by bài/bài hát/nhạc/ca khúc/bản nhạc. */
+        for (f = 0; f < sizeof(CPVN_MUSIC_POLITE_BEFORE_NOUN) / sizeof(CPVN_MUSIC_POLITE_BEFORE_NOUN[0]); ++f) {
+            const char *fp = CPVN_MUSIC_POLITE_BEFORE_NOUN[f];
+            size_t flen = strlen(fp);
+            if (norm_len > flen && strncmp(norm, fp, flen) == 0 && norm[flen] == ' ') {
+                const char *after = norm + flen + 1;
+                size_t after_len = norm_len - (flen + 1);
+                size_t k;
+                int followed_by_noun = 0;
+                for (k = 0; k < sizeof(CPVN_MUSIC_NOUN_AFTER_POLITE) / sizeof(CPVN_MUSIC_NOUN_AFTER_POLITE[0]); ++k) {
+                    if (cpvn_starts_with_word(after, after_len, CPVN_MUSIC_NOUN_AFTER_POLITE[k])) {
+                        followed_by_noun = 1;
+                        break;
+                    }
+                }
+                if (followed_by_noun) {
+                    size_t orig_after = orig_end_map[flen];
+                    size_t rem_start;
+                    size_t rem_end;
+                    cpvn_trim_bounds(query + start + orig_after, (end - start) - orig_after, &rem_start, &rem_end);
+                    if (rem_start < rem_end) {
+                        size_t new_len = rem_end - rem_start;
+                        memmove(query, query + start + orig_after + rem_start, new_len);
+                        query[new_len] = '\0';
+                        stripped = 1;
+                        break;
+                    }
+                }
+            }
+        }
+        if (stripped) {
+            continue;
+        }
+
+        /* Strip safe leading fillers (never strip 'nhạc' if followed by genre/mood!). */
         for (f = 0; f < sizeof(CPVN_MUSIC_FILLERS) / sizeof(CPVN_MUSIC_FILLERS[0]); ++f) {
             const char *fp = CPVN_MUSIC_FILLERS[f];
             size_t flen = strlen(fp);
@@ -510,8 +1590,450 @@ static void cpvn_clean_music_query(char *query) {
                 }
             }
         }
+        if (stripped) {
+            continue;
+        }
+        if (norm_len > 5 && (strncmp(norm, "nhac ", 5) == 0)) {
+            size_t orig_after = orig_end_map[4];
+            if (orig_after < (end - start) && !cpvn_is_music_genre_query(query + start + orig_after)) {
+                size_t rem_start;
+                size_t rem_end;
+                cpvn_trim_bounds(query + start + orig_after, (end - start) - orig_after, &rem_start, &rem_end);
+                if (rem_start < rem_end) {
+                    size_t new_len = rem_end - rem_start;
+                    memmove(query, query + start + orig_after + rem_start, new_len);
+                    query[new_len] = '\0';
+                    stripped = 1;
+                }
+            }
+        } else if (norm_len > 7 && strncmp(norm, "nhạc ", 7) == 0) {
+            size_t orig_after = orig_end_map[6];
+            if (orig_after < (end - start) && !cpvn_is_music_genre_query(query + start + orig_after)) {
+                size_t rem_start;
+                size_t rem_end;
+                cpvn_trim_bounds(query + start + orig_after, (end - start) - orig_after, &rem_start, &rem_end);
+                if (rem_start < rem_end) {
+                    size_t new_len = rem_end - rem_start;
+                    memmove(query, query + start + orig_after + rem_start, new_len);
+                    query[new_len] = '\0';
+                    stripped = 1;
+                }
+            }
+        }
         if (!stripped) {
             break;
+        }
+    }
+
+    /* Smart genre/mood preservation when the matched prefix ended with 'nhạc'. */
+    if (prefix_ended_with_nhac && query[0] != '\0') {
+        char norm[CPVN_MAX_QUERY_LEN];
+        size_t orig_end_map[CPVN_MAX_QUERY_LEN];
+        int nlen = cpvn_normalize_with_map(query, strlen(query), norm, orig_end_map, sizeof(norm));
+        if (nlen > 0 &&
+            !cpvn_starts_with_word(norm, (size_t)nlen, "nhac") &&
+            !cpvn_starts_with_word(norm, (size_t)nlen, "nhạc") &&
+            cpvn_is_music_genre_query(query)) {
+            static const char NHAC_PREFIX[] = "nhạc ";
+            size_t p_len = sizeof(NHAC_PREFIX) - 1;
+            size_t q_len = strlen(query);
+            if (p_len + q_len < CPVN_MAX_QUERY_LEN) {
+                memmove(query + p_len, query, q_len + 1);
+                memcpy(query, NHAC_PREFIX, p_len);
+            }
+        }
+    }
+}
+
+static int cpvn_match_exact_rules(const char *norm, cpvn_intent_t *intent_out) {
+    size_t i;
+    size_t exact_count = sizeof(CPVN_EXACT_RULES) / sizeof(CPVN_EXACT_RULES[0]);
+    for (i = 0; i < exact_count; ++i) {
+        if (strcmp(norm, CPVN_EXACT_RULES[i].phrase) == 0) {
+            *intent_out = CPVN_EXACT_RULES[i].intent;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int cpvn_parse_vn_number_0_100(const char *norm, int *val_out) {
+    static const char *const PCT_SUFFIXES[] = {
+        "phan tram", "phần trăm"
+    };
+    char buf[128];
+    size_t len;
+    size_t i;
+    char *toks[4];
+    int ntok = 0;
+    char *p;
+
+    if (norm == NULL || val_out == NULL) {
+        return 0;
+    }
+    len = strlen(norm);
+    while (len > 0 && norm[len - 1] == ' ') len--;
+    if (len == 0 || len >= sizeof(buf)) {
+        return 0;
+    }
+    memcpy(buf, norm, len);
+    buf[len] = '\0';
+
+    /* Strip optional trailing '%' or 'phần trăm' / 'phan tram' */
+    if (len > 0 && buf[len - 1] == '%') {
+        buf[--len] = '\0';
+        while (len > 0 && buf[len - 1] == ' ') buf[--len] = '\0';
+    } else {
+        for (i = 0; i < sizeof(PCT_SUFFIXES) / sizeof(PCT_SUFFIXES[0]); ++i) {
+            size_t mstart = 0;
+            if (cpvn_ends_with_word(buf, len, PCT_SUFFIXES[i], &mstart) && mstart > 0) {
+                len = mstart;
+                buf[len] = '\0';
+                while (len > 0 && buf[len - 1] == ' ') buf[--len] = '\0';
+                break;
+            }
+        }
+    }
+    if (len == 0) {
+        return 0;
+    }
+
+    /* Symbolic volume aliases */
+    if (strcmp(buf, "toi da") == 0 || strcmp(buf, "tối đa") == 0 ||
+        strcmp(buf, "max") == 0 || strcmp(buf, "het co") == 0 || strcmp(buf, "hết cỡ") == 0) {
+        *val_out = 100;
+        return 1;
+    }
+    if (strcmp(buf, "toi thieu") == 0 || strcmp(buf, "tối thiểu") == 0 ||
+        strcmp(buf, "min") == 0) {
+        *val_out = 10;
+        return 1;
+    }
+    if (strcmp(buf, "mot nua") == 0 || strcmp(buf, "một nửa") == 0 ||
+        strcmp(buf, "nua") == 0 || strcmp(buf, "nửa") == 0 ||
+        strcmp(buf, "giua") == 0 || strcmp(buf, "giữa") == 0) {
+        *val_out = 50;
+        return 1;
+    }
+
+    /* Pure ASCII integer */
+    {
+        int all_digits = 1;
+        int v = 0;
+        for (i = 0; i < len; ++i) {
+            if (buf[i] < '0' || buf[i] > '9') {
+                all_digits = 0;
+                break;
+            }
+            if (v < 10000) {
+                v = v * 10 + (buf[i] - '0');
+            }
+        }
+        if (all_digits) {
+            *val_out = (v > 100) ? 100 : v;
+            return 1;
+        }
+    }
+
+    /* Spoken Vietnamese numbers 0..100 */
+    p = buf;
+    while (*p != '\0') {
+        while (*p == ' ') p++;
+        if (*p == '\0') break;
+        if (ntok >= 4) return 0;
+        toks[ntok++] = p;
+        while (*p != '\0' && *p != ' ') p++;
+        if (*p == ' ') *p++ = '\0';
+    }
+    if (ntok == 0) {
+        return 0;
+    }
+
+    /* Helper inline via macro to match 0..9 (+ variants when allow_var!=0) */
+#define CPVN_VOL_DIGIT(str, allow_var, out_d) do { \
+    const char *_s = (str); \
+    if (strcmp(_s, "khong") == 0 || strcmp(_s, "không") == 0) { (out_d) = 0; } \
+    else if (strcmp(_s, "mot") == 0 || strcmp(_s, "một") == 0 || ((allow_var) && strcmp(_s, "mốt") == 0)) { (out_d) = 1; } \
+    else if (strcmp(_s, "hai") == 0) { (out_d) = 2; } \
+    else if (strcmp(_s, "ba") == 0) { (out_d) = 3; } \
+    else if (strcmp(_s, "bon") == 0 || strcmp(_s, "bốn") == 0 || ((allow_var) && (strcmp(_s, "tu") == 0 || strcmp(_s, "tư") == 0))) { (out_d) = 4; } \
+    else if (strcmp(_s, "nam") == 0 || strcmp(_s, "năm") == 0 || ((allow_var) && (strcmp(_s, "lam") == 0 || strcmp(_s, "lăm") == 0))) { (out_d) = 5; } \
+    else if (strcmp(_s, "sau") == 0 || strcmp(_s, "sáu") == 0) { (out_d) = 6; } \
+    else if (strcmp(_s, "bay") == 0 || strcmp(_s, "bảy") == 0 || strcmp(_s, "bẩy") == 0) { (out_d) = 7; } \
+    else if (strcmp(_s, "tam") == 0 || strcmp(_s, "tám") == 0) { (out_d) = 8; } \
+    else if (strcmp(_s, "chin") == 0 || strcmp(_s, "chín") == 0) { (out_d) = 9; } \
+    else { (out_d) = -1; } \
+} while (0)
+
+    if (ntok == 1) {
+        int d = -1;
+        if (strcmp(toks[0], "muoi") == 0 || strcmp(toks[0], "mười") == 0) {
+            *val_out = 10;
+            return 1;
+        }
+        if (strcmp(toks[0], "tram") == 0 || strcmp(toks[0], "trăm") == 0) {
+            *val_out = 100;
+            return 1;
+        }
+        CPVN_VOL_DIGIT(toks[0], 0, d);
+        if (d >= 0) {
+            *val_out = d;
+            return 1;
+        }
+        return 0;
+    }
+    if (ntok == 2) {
+        int d0 = -1;
+        int d1 = -1;
+        /* 'một trăm' -> 100 */
+        if ((strcmp(toks[0], "mot") == 0 || strcmp(toks[0], "một") == 0) &&
+            (strcmp(toks[1], "tram") == 0 || strcmp(toks[1], "trăm") == 0)) {
+            *val_out = 100;
+            return 1;
+        }
+        /* 'mười <1..9/lăm/tư>' -> 11..19 */
+        if (strcmp(toks[0], "muoi") == 0 || strcmp(toks[0], "mười") == 0) {
+            CPVN_VOL_DIGIT(toks[1], 1, d1);
+            if (d1 >= 1 && d1 <= 9) {
+                *val_out = 10 + d1;
+                return 1;
+            }
+            return 0;
+        }
+        /* '<2..9> mươi' -> 20..90 */
+        CPVN_VOL_DIGIT(toks[0], 0, d0);
+        if (d0 >= 2 && d0 <= 9 && (strcmp(toks[1], "muoi") == 0 || strcmp(toks[1], "mươi") == 0)) {
+            *val_out = d0 * 10;
+            return 1;
+        }
+        /* Compact '<2..9> <1..9/mốt/tư/lăm>' e.g. 'năm lăm' -> 55, 'hai mốt' -> 21 */
+        if (d0 >= 2 && d0 <= 9) {
+            CPVN_VOL_DIGIT(toks[1], 1, d1);
+            if (d1 >= 1 && d1 <= 9) {
+                *val_out = d0 * 10 + d1;
+                return 1;
+            }
+        }
+        return 0;
+    }
+    if (ntok == 3) {
+        int d0 = -1;
+        int d1 = -1;
+        CPVN_VOL_DIGIT(toks[0], 0, d0);
+        CPVN_VOL_DIGIT(toks[2], 1, d1);
+        if (d0 >= 2 && d0 <= 9 &&
+            (strcmp(toks[1], "muoi") == 0 || strcmp(toks[1], "mươi") == 0) &&
+            d1 >= 1 && d1 <= 9) {
+            *val_out = d0 * 10 + d1;
+            return 1;
+        }
+        return 0;
+    }
+
+#undef CPVN_VOL_DIGIT
+    return 0;
+}
+
+static int cpvn_try_match_volume_set(const char *norm, char *query_out, size_t query_cap) {
+    static const char *const CONNECTORS[] = {
+        "muc", "mức", "len", "lên", "xuong", "xuống",
+        "toi", "tới", "den", "đến", "la", "là", "o", "ở"
+    };
+    size_t norm_len = strlen(norm);
+    size_t i;
+    for (i = 0; i < sizeof(CPVN_VOLUME_SET_PREFIXES) / sizeof(CPVN_VOLUME_SET_PREFIXES[0]); ++i) {
+        const char *p = CPVN_VOLUME_SET_PREFIXES[i];
+        size_t plen = strlen(p);
+        if (norm_len > plen && strncmp(norm, p, plen) == 0 && norm[plen] == ' ') {
+            const char *rest = norm + plen + 1;
+            size_t rlen;
+            size_t c;
+            int val = 0;
+            while (*rest == ' ') rest++;
+            rlen = strlen(rest);
+            for (c = 0; c < sizeof(CONNECTORS) / sizeof(CONNECTORS[0]); ++c) {
+                if (cpvn_starts_with_word(rest, rlen, CONNECTORS[c])) {
+                    rest += strlen(CONNECTORS[c]);
+                    break;
+                }
+            }
+            while (*rest == ' ') rest++;
+            if (cpvn_parse_vn_number_0_100(rest, &val)) {
+                if (val < 0) val = 0;
+                if (val > 100) val = 100;
+                snprintf(query_out, query_cap, "%d", val);
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+
+static int cpvn_match_open_app_norm(const char *norm, char *key_out, size_t key_cap) {
+    size_t norm_len = strlen(norm);
+    const char *rest = NULL;
+    int verb_kind = 0; /* 1=general, 2=xem, 3=kiem_tra */
+    size_t i;
+
+    for (i = 0; i < sizeof(CPVN_OPEN_APP_VERBS) / sizeof(CPVN_OPEN_APP_VERBS[0]); ++i) {
+        const char *v = CPVN_OPEN_APP_VERBS[i];
+        size_t vlen = strlen(v);
+        if (norm_len > vlen && strncmp(norm, v, vlen) == 0 && norm[vlen] == ' ') {
+            rest = norm + vlen + 1;
+            verb_kind = 1;
+            break;
+        }
+    }
+    if (!rest) {
+        if (norm_len > 4 && strncmp(norm, "xem ", 4) == 0) {
+            rest = norm + 4;
+            verb_kind = 2;
+        } else if (norm_len > 9 && strncmp(norm, "kiem tra ", 9) == 0) {
+            rest = norm + 9;
+            verb_kind = 3;
+        } else if (norm_len > 11 && strncmp(norm, "kiểm tra ", 11) == 0) {
+            rest = norm + 11;
+            verb_kind = 3;
+        }
+    }
+    if (!rest) {
+        return 0;
+    }
+    while (*rest == ' ') rest++;
+    /* Allow optional polite infix after verb (e.g. 'mở giúp anh VietMap') */
+    for (i = 0; i < sizeof(CPVN_OPEN_APP_INFIX_POLITE) / sizeof(CPVN_OPEN_APP_INFIX_POLITE[0]); ++i) {
+        const char *ip = CPVN_OPEN_APP_INFIX_POLITE[i];
+        size_t ilen = strlen(ip);
+        if (strlen(rest) > ilen && strncmp(rest, ip, ilen) == 0 && rest[ilen] == ' ') {
+            rest += ilen + 1;
+            while (*rest == ' ') rest++;
+            break;
+        }
+    }
+    /* Strip optional 'ung dung ' / 'ứng dụng ' / 'app ' before app name */
+    if (strncmp(rest, "ung dung ", 9) == 0 && strcmp(rest, "ung dung nhac") != 0) {
+        rest += 9;
+    } else if (strncmp(rest, "ứng dụng ", 13) == 0 && strcmp(rest, "ứng dụng nhạc") != 0) {
+        rest += 13;
+    } else if (strncmp(rest, "app ", 4) == 0) {
+        rest += 4;
+    }
+    while (*rest == ' ') rest++;
+
+    for (i = 0; i < sizeof(CPVN_APP_ALIASES) / sizeof(CPVN_APP_ALIASES[0]); ++i) {
+        if (strcmp(rest, CPVN_APP_ALIASES[i].phrase) == 0) {
+            if (verb_kind == 2 && !CPVN_APP_ALIASES[i].allow_xem) {
+                return 0;
+            }
+            if (verb_kind == 3 && !CPVN_APP_ALIASES[i].allow_kiem_tra) {
+                return 0;
+            }
+            cpvn_copy_utf8_safe(CPVN_APP_ALIASES[i].key, strlen(CPVN_APP_ALIASES[i].key), key_out, key_cap);
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int cpvn_try_stage_c_exact(const char *buf, cpvn_command_t *out) {
+    char norm[CPVN_NORM_BUF_CAP];
+    size_t orig_end_map[CPVN_NORM_BUF_CAP];
+    size_t len = strlen(buf);
+    int nlen;
+
+    if (len == 0 || len >= CPVN_NORM_BUF_CAP) {
+        return 0;
+    }
+    nlen = cpvn_normalize_with_map(buf, len, norm, orig_end_map, sizeof(norm));
+    if (nlen <= 0) {
+        return 0;
+    }
+
+    /* Check VOLUME_SET before exact VOLUME_UP/DOWN only if it actually parses a number */
+    if (cpvn_try_match_volume_set(norm, out->query, CPVN_MAX_QUERY_LEN)) {
+        out->intent = CPVN_INTENT_VOLUME_SET;
+        return 1;
+    }
+    if (cpvn_match_exact_rules(norm, &out->intent)) {
+        out->query[0] = '\0';
+        return 1;
+    }
+    if (cpvn_match_open_app_norm(norm, out->query, CPVN_MAX_QUERY_LEN)) {
+        out->intent = CPVN_INTENT_OPEN_APP;
+        return 1;
+    }
+    return 0;
+}
+
+static int cpvn_has_poi_keyword(const char *norm, size_t norm_len) {
+    size_t i;
+    for (i = 0; i < sizeof(CPVN_POI_KEYWORDS) / sizeof(CPVN_POI_KEYWORDS[0]); ++i) {
+        if (cpvn_contains_word_phrase(norm, norm_len, CPVN_POI_KEYWORDS[i])) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int cpvn_is_nearby_suffix(const char *norm, size_t norm_len) {
+    return cpvn_ends_with_word(norm, norm_len, "gan day", NULL) ||
+           cpvn_ends_with_word(norm, norm_len, "gần đây", NULL) ||
+           cpvn_ends_with_word(norm, norm_len, "gan nhat", NULL) ||
+           cpvn_ends_with_word(norm, norm_len, "gần nhất", NULL);
+}
+
+static void cpvn_rewrite_do_xang_poi(char *query) {
+    static const char *const DO_XANG[] = {
+        "cho do xang", "chỗ đổ xăng", "do xang", "đổ xăng"
+    };
+    size_t qlen = strlen(query);
+    size_t start;
+    size_t end;
+    char norm[CPVN_MAX_QUERY_LEN];
+    size_t orig_end_map[CPVN_MAX_QUERY_LEN];
+    int nlen;
+    size_t i;
+
+    cpvn_trim_bounds(query, qlen, &start, &end);
+    if (start >= end) {
+        return;
+    }
+    nlen = cpvn_normalize_with_map(query + start, end - start, norm, orig_end_map, sizeof(norm));
+    if (nlen <= 0) {
+        return;
+    }
+    for (i = 0; i < sizeof(DO_XANG) / sizeof(DO_XANG[0]); ++i) {
+        if (cpvn_starts_with_word(norm, (size_t)nlen, DO_XANG[i])) {
+            size_t plen = strlen(DO_XANG[i]);
+            size_t orig_after = orig_end_map[plen - 1];
+            const char *suffix = query + start + orig_after;
+            char tmp[CPVN_MAX_QUERY_LEN];
+            int n = snprintf(tmp, sizeof(tmp), "cây xăng%s", suffix);
+            if (n > 0 && (size_t)n < sizeof(tmp)) {
+                cpvn_copy_utf8_safe(tmp, (size_t)n, query, CPVN_MAX_QUERY_LEN);
+            }
+            return;
+        }
+    }
+}
+
+static void cpvn_clean_nav_query(char *query) {
+    int pass;
+    for (pass = 0; pass < 3; ++pass) {
+        if (!cpvn_strip_one_trailing_list(query,
+                                          CPVN_NAV_TRAILING,
+                                          sizeof(CPVN_NAV_TRAILING) / sizeof(CPVN_NAV_TRAILING[0]))) {
+            break;
+        }
+    }
+    (void)cpvn_strip_one_leading_list(query,
+                                      CPVN_NAV_FILLERS,
+                                      sizeof(CPVN_NAV_FILLERS) / sizeof(CPVN_NAV_FILLERS[0]));
+    cpvn_rewrite_do_xang_poi(query);
+    {
+        char norm_q[CPVN_MAX_QUERY_LEN];
+        if (cpvn_normalize_vn_spoken_numbers(query, norm_q, sizeof(norm_q)) >= 0) {
+            cpvn_copy_utf8_safe(norm_q, strlen(norm_q), query, CPVN_MAX_QUERY_LEN);
         }
     }
 }
@@ -536,6 +2058,24 @@ const char *cpvn_intent_name(cpvn_intent_t intent) {
             return "MEDIA_NEXT";
         case CPVN_INTENT_MEDIA_PREV:
             return "MEDIA_PREV";
+        case CPVN_INTENT_OPEN_APP:
+            return "OPEN_APP";
+        case CPVN_INTENT_GO_HOME:
+            return "GO_HOME";
+        case CPVN_INTENT_VOLUME_UP:
+            return "VOLUME_UP";
+        case CPVN_INTENT_VOLUME_DOWN:
+            return "VOLUME_DOWN";
+        case CPVN_INTENT_VOLUME_MUTE:
+            return "VOLUME_MUTE";
+        case CPVN_INTENT_VOLUME_UNMUTE:
+            return "VOLUME_UNMUTE";
+        case CPVN_INTENT_VOLUME_SET:
+            return "VOLUME_SET";
+        case CPVN_INTENT_QUERY_TIME:
+            return "QUERY_TIME";
+        case CPVN_INTENT_QUERY_DATE:
+            return "QUERY_DATE";
         default:
             return "UNKNOWN";
     }
@@ -546,7 +2086,7 @@ int cpvn_parse_command(const char *utterance, cpvn_command_t *out) {
     size_t start;
     size_t end;
     size_t trimmed_len;
-    const char *trimmed;
+    char work[CPVN_NORM_BUF_CAP];
     char norm[CPVN_NORM_BUF_CAP];
     size_t orig_end_map[CPVN_NORM_BUF_CAP];
     int norm_len_i;
@@ -569,43 +2109,66 @@ int cpvn_parse_command(const char *utterance, cpvn_command_t *out) {
         return 0;
     }
 
-    trimmed = utterance + start;
     trimmed_len = end - start;
-
-    /* Cap normalized prefix inspection safely while keeping full trimmed slice */
-    if (trimmed_len >= CPVN_NORM_BUF_CAP) {
-        size_t cap_len = CPVN_NORM_BUF_CAP - 1;
-        while (cap_len > 0 && ((unsigned char)trimmed[cap_len] & 0xC0u) == 0x80u) {
-            cap_len -= 1;
-        }
-        norm_len_i = cpvn_normalize_with_map(trimmed, cap_len, norm, orig_end_map, CPVN_NORM_BUF_CAP);
+    if (trimmed_len >= sizeof(work)) {
+        cpvn_copy_utf8_safe(utterance + start, trimmed_len, work, sizeof(work));
     } else {
-        norm_len_i = cpvn_normalize_with_map(trimmed, trimmed_len, norm, orig_end_map, CPVN_NORM_BUF_CAP);
+        memcpy(work, utterance + start, trimmed_len);
+        work[trimmed_len] = '\0';
     }
-    if (norm_len_i <= 0) {
-        return 0;
-    }
-    norm_len = (size_t)norm_len_i;
 
-    /* 1. Exact commands (only valid if utterance was not truncated) */
+    /* STAGE A: iterative leading conversational/polite wrapper stripping (max 4 passes) */
+    cpvn_strip_leading_wrappers(work);
+
+    /* STAGE B & C: exact rules, VOLUME_SET, OPEN_APP (unstripped first, then trailing stripped up to 3 passes) */
     if (trimmed_len < CPVN_NORM_BUF_CAP) {
-        size_t exact_count = sizeof(CPVN_EXACT_RULES) / sizeof(CPVN_EXACT_RULES[0]);
-        for (i = 0; i < exact_count; ++i) {
-            if (strcmp(norm, CPVN_EXACT_RULES[i].phrase) == 0) {
-                out->intent = CPVN_EXACT_RULES[i].intent;
+        char exact_buf[CPVN_NORM_BUF_CAP];
+        int pass;
+
+        if (cpvn_try_stage_c_exact(work, out)) {
+            return 0;
+        }
+        cpvn_copy_utf8_safe(work, strlen(work), exact_buf, sizeof(exact_buf));
+        for (pass = 0; pass < 3; ++pass) {
+            if (!cpvn_strip_one_trailing_list(exact_buf,
+                                              CPVN_EXACT_TRAILING,
+                                              sizeof(CPVN_EXACT_TRAILING) / sizeof(CPVN_EXACT_TRAILING[0]))) {
+                break;
+            }
+            if (cpvn_try_stage_c_exact(exact_buf, out)) {
+                return 0;
+            }
+        }
+        /* Fallback: if 'đi em' / 'nhé em' / 'nha em' stripped too much (e.g. 'nhỏ đi em' -> 'nhỏ'), try stripping bare 'em' */
+        {
+            static const char *const BARE_EM[] = { "em" };
+            char em_buf[CPVN_NORM_BUF_CAP];
+            cpvn_copy_utf8_safe(work, strlen(work), em_buf, sizeof(em_buf));
+            if (cpvn_strip_one_trailing_list(em_buf, BARE_EM, 1) && cpvn_try_stage_c_exact(em_buf, out)) {
                 return 0;
             }
         }
     }
 
-    /* 2. Prefix commands with mandatory whitespace boundary and non-empty query */
+    /* Normalize working buffer for Stage D prefix & POI extraction */
+    trimmed_len = strlen(work);
+    if (trimmed_len == 0) {
+        return 0;
+    }
+    norm_len_i = cpvn_normalize_with_map(work, trimmed_len, norm, orig_end_map, CPVN_NORM_BUF_CAP);
+    if (norm_len_i <= 0) {
+        return 0;
+    }
+    norm_len = (size_t)norm_len_i;
+
+    /* STAGE D.1: Prefix commands (mandatory whitespace boundary and non-empty query) */
     {
         size_t prefix_count = sizeof(CPVN_PREFIX_RULES) / sizeof(CPVN_PREFIX_RULES[0]);
         for (i = 0; i < prefix_count; ++i) {
             const char *p = CPVN_PREFIX_RULES[i].phrase;
             size_t plen = strlen(p);
             if (norm_len == plen && strcmp(norm, p) == 0) {
-                /* Matched a complete command prefix with no query; do not fall through to a shorter prefix. */
+                /* Matched a complete command prefix with no query; do not fall through to shorter prefix. */
                 return 0;
             }
             if (norm_len > plen && strncmp(norm, p, plen) == 0 && norm[plen] == ' ') {
@@ -615,26 +2178,112 @@ int cpvn_parse_command(const char *utterance, cpvn_command_t *out) {
                 if (orig_after >= trimmed_len) {
                     return 0;
                 }
-                cpvn_trim_bounds(trimmed + orig_after, trimmed_len - orig_after, &q_start, &q_end);
+                cpvn_trim_bounds(work + orig_after, trimmed_len - orig_after, &q_start, &q_end);
                 if (q_start < q_end) {
                     out->intent = CPVN_PREFIX_RULES[i].intent;
-                    cpvn_copy_utf8_safe(trimmed + orig_after + q_start,
+                    cpvn_copy_utf8_safe(work + orig_after + q_start,
                                         q_end - q_start,
                                         out->query,
                                         CPVN_MAX_QUERY_LEN);
                     if (out->intent == CPVN_INTENT_PLAY_YTMUSIC ||
                         out->intent == CPVN_INTENT_PLAY_YOUTUBE) {
-                        cpvn_clean_music_query(out->query);
+                        cpvn_strip_music_trailing_and_platform(out->query, &out->intent);
+                        cpvn_clean_music_query(out->query, CPVN_PREFIX_RULES[i].ends_with_nhac);
                     } else if (out->intent == CPVN_INTENT_NAVIGATE) {
-                        char norm_q[CPVN_MAX_QUERY_LEN];
-                        if (cpvn_normalize_vn_spoken_numbers(out->query, norm_q, sizeof(norm_q)) >= 0) {
-                            cpvn_copy_utf8_safe(norm_q, strlen(norm_q), out->query, CPVN_MAX_QUERY_LEN);
-                        }
+                        cpvn_clean_nav_query(out->query);
                     }
                 }
                 return 0;
             }
         }
+    }
+
+    /* STAGE D.2: Verb-less & verb-prefixed music collection starters (keep keyword in query) */
+    {
+        static const char *const COLL_VERBS[] = {
+            "mo", "mở", "phat", "phát", "nghe", "bat", "bật"
+        };
+        size_t keep_offset_norm = 0;
+        size_t keep_offset_orig = 0;
+        const char *cand_norm = norm;
+        size_t cand_norm_len = norm_len;
+        size_t v;
+        for (v = 0; v < sizeof(COLL_VERBS) / sizeof(COLL_VERBS[0]); ++v) {
+            size_t vlen = strlen(COLL_VERBS[v]);
+            if (norm_len > vlen && strncmp(norm, COLL_VERBS[v], vlen) == 0 && norm[vlen] == ' ') {
+                keep_offset_norm = vlen + 1;
+                keep_offset_orig = orig_end_map[vlen];
+                cand_norm = norm + keep_offset_norm;
+                cand_norm_len = norm_len - keep_offset_norm;
+                break;
+            }
+        }
+        for (i = 0; i < sizeof(CPVN_MUSIC_KEEP_PREFIXES) / sizeof(CPVN_MUSIC_KEEP_PREFIXES[0]); ++i) {
+            const char *kp = CPVN_MUSIC_KEEP_PREFIXES[i];
+            size_t klen = strlen(kp);
+            if (cand_norm_len > klen && strncmp(cand_norm, kp, klen) == 0 && cand_norm[klen] == ' ') {
+                size_t q_start = 0;
+                size_t q_end = 0;
+                if (keep_offset_orig < trimmed_len) {
+                    cpvn_trim_bounds(work + keep_offset_orig, trimmed_len - keep_offset_orig, &q_start, &q_end);
+                    if (q_start < q_end) {
+                        out->intent = CPVN_INTENT_PLAY_YTMUSIC;
+                        cpvn_copy_utf8_safe(work + keep_offset_orig + q_start,
+                                            q_end - q_start,
+                                            out->query,
+                                            CPVN_MAX_QUERY_LEN);
+                        cpvn_strip_music_trailing_and_platform(out->query, &out->intent);
+                        return 0;
+                    }
+                }
+            }
+        }
+    }
+
+    /* STAGE D.3: Nearby POI 'tim ...' patterns -> NAVIGATE */
+    for (i = 0; i < sizeof(CPVN_POI_FIND_PREFIXES) / sizeof(CPVN_POI_FIND_PREFIXES[0]); ++i) {
+        const char *fp = CPVN_POI_FIND_PREFIXES[i];
+        size_t flen = strlen(fp);
+        if (norm_len > flen && strncmp(norm, fp, flen) == 0 && norm[flen] == ' ') {
+            const char *rest_norm = norm + flen + 1;
+            size_t rest_len = norm_len - (flen + 1);
+            /* Guard against music phrases */
+            if (cpvn_starts_with_word(rest_norm, rest_len, "bai") ||
+                cpvn_starts_with_word(rest_norm, rest_len, "bài") ||
+                cpvn_starts_with_word(rest_norm, rest_len, "nhac") ||
+                cpvn_starts_with_word(rest_norm, rest_len, "nhạc") ||
+                cpvn_starts_with_word(rest_norm, rest_len, "youtube") ||
+                cpvn_starts_with_word(rest_norm, rest_len, "ca khuc") ||
+                cpvn_starts_with_word(rest_norm, rest_len, "ca khúc") ||
+                cpvn_starts_with_word(rest_norm, rest_len, "video")) {
+                return 0;
+            }
+            if (cpvn_has_poi_keyword(rest_norm, rest_len) || cpvn_is_nearby_suffix(rest_norm, rest_len)) {
+                size_t orig_after = orig_end_map[flen];
+                size_t q_start;
+                size_t q_end;
+                if (orig_after < trimmed_len) {
+                    cpvn_trim_bounds(work + orig_after, trimmed_len - orig_after, &q_start, &q_end);
+                    if (q_start < q_end) {
+                        out->intent = CPVN_INTENT_NAVIGATE;
+                        cpvn_copy_utf8_safe(work + orig_after + q_start,
+                                            q_end - q_start,
+                                            out->query,
+                                            CPVN_MAX_QUERY_LEN);
+                        cpvn_clean_nav_query(out->query);
+                        return 0;
+                    }
+                }
+            }
+        }
+    }
+
+    /* STAGE D.4: Standalone '<POI> ... gan day / gan nhat' -> NAVIGATE */
+    if (cpvn_has_poi_keyword(norm, norm_len) && cpvn_is_nearby_suffix(norm, norm_len)) {
+        out->intent = CPVN_INTENT_NAVIGATE;
+        cpvn_copy_utf8_safe(work, trimmed_len, out->query, CPVN_MAX_QUERY_LEN);
+        cpvn_clean_nav_query(out->query);
+        return 0;
     }
 
     return 0;
@@ -1127,6 +2776,11 @@ static int cpvn_is_single_addr_kw(const cpvn_tok_t *t) {
            strcmp(s, "to") == 0 || strcmp(s, "tổ") == 0 ||
            strcmp(s, "tang") == 0 || strcmp(s, "tầng") == 0 ||
            strcmp(s, "phong") == 0 || strcmp(s, "phòng") == 0 ||
+           strcmp(s, "quan") == 0 || strcmp(s, "quận") == 0 ||
+           strcmp(s, "phuong") == 0 || strcmp(s, "phường") == 0 ||
+           strcmp(s, "xa") == 0 || strcmp(s, "xã") == 0 ||
+           strcmp(s, "khu") == 0 ||
+           strcmp(s, "toa") == 0 || strcmp(s, "tòa") == 0 ||
            strcmp(s, "km") == 0 || strcmp(s, "ql") == 0 || strcmp(s, "tl") == 0;
 }
 
@@ -1135,14 +2789,23 @@ static int cpvn_is_pair_addr_kw(const cpvn_tok_t *prev, const cpvn_tok_t *cur) {
     return (strcmp(prev->low, "quoc") == 0 && strcmp(cur->low, "lo") == 0) ||
            (strcmp(prev->low, "quốc") == 0 && strcmp(cur->low, "lộ") == 0) ||
            (strcmp(prev->low, "tinh") == 0 && strcmp(cur->low, "lo") == 0) ||
-           (strcmp(prev->low, "tỉnh") == 0 && strcmp(cur->low, "lộ") == 0);
+           (strcmp(prev->low, "tỉnh") == 0 && strcmp(cur->low, "lộ") == 0) ||
+           (strcmp(prev->low, "duong") == 0 && strcmp(cur->low, "so") == 0) ||
+           (strcmp(prev->low, "đường") == 0 && strcmp(cur->low, "số") == 0) ||
+           (strcmp(prev->low, "vanh") == 0 && strcmp(cur->low, "dai") == 0) ||
+           (strcmp(prev->low, "vành") == 0 && strcmp(cur->low, "đai") == 0) ||
+           (strcmp(prev->low, "cao") == 0 && strcmp(cur->low, "toc") == 0) ||
+           (strcmp(prev->low, "cao") == 0 && strcmp(cur->low, "tốc") == 0) ||
+           (strcmp(prev->low, "nha") == 0 && strcmp(cur->low, "so") == 0) ||
+           (strcmp(prev->low, "nhà") == 0 && strcmp(cur->low, "số") == 0);
 }
 
 static int cpvn_is_slash_single(const cpvn_tok_t *t) {
     if (!t->low_ok) return 0;
     return strcmp(t->low, "xuyet") == 0 || strcmp(t->low, "xuyệt") == 0 ||
            strcmp(t->low, "xet") == 0 || strcmp(t->low, "xẹt") == 0 ||
-           strcmp(t->low, "set") == 0 || strcmp(t->low, "sẹt") == 0;
+           strcmp(t->low, "set") == 0 || strcmp(t->low, "sẹt") == 0 ||
+           strcmp(t->low, "tren") == 0 || strcmp(t->low, "trên") == 0;
 }
 
 static int cpvn_is_slash_pair(const cpvn_tok_t *a, const cpvn_tok_t *b) {
@@ -1271,6 +2934,15 @@ static int cpvn_try_hundreds(const char *src,
                     return 1;
                 }
             }
+            /* Compact single tens digit after 'trăm': e.g. 'một trăm mốt' -> 110, 'ba trăm hai' -> 320, 'một trăm tư' -> 140.
+             * Exclude 'năm'/'nam' so 'một trăm năm' (100 years) stays '100 năm'. */
+            if (cpvn_parse_single_digit_word(&t2, 0, 1, &u) && u >= 1 && u <= 9 &&
+                !(strcmp(t2.low, "nam") == 0 || strcmp(t2.low, "năm") == 0) &&
+                (!t2.is_upper_start || cpvn_tok_is_unambig_unit_variant(&t2))) {
+                *val_out = base + (unsigned int)(u * 10);
+                *end_out = t2.end;
+                return 1;
+            }
         }
         /* Reject bare 'không trăm' without tail */
         if (h == 0 && end_pos == t1.end) {
@@ -1381,6 +3053,7 @@ int cpvn_normalize_vn_spoken_numbers(const char *src, char *dst, size_t dst_cap)
     int has_prev = 0;
     cpvn_tok_t prev_tok;
     int after_addr = 0;
+    int after_road_kw = 0;
     int prev_was_num = 0;
     int after_slash_num = 0;
     cpvn_tok_t cur;
@@ -1477,8 +3150,19 @@ int cpvn_normalize_vn_spoken_numbers(const char *src, char *dst, size_t dst_cap)
                             dst[0] = '\0';
                             return -1;
                         }
+                        /* Attach single uppercase road letter suffix (e.g. 'Quốc lộ một A' -> 'Quốc lộ 1A') */
+                        if (after_road_kw && cpvn_tok_next_ws(src, src_len, &scan, &nxt) &&
+                            (nxt.end - nxt.start) == 1 &&
+                            src[nxt.start] >= 'A' && src[nxt.start] <= 'Z') {
+                            if (cpvn_buf_append(pass1, sizeof(pass1), &out1, src + nxt.start, 1) < 0) {
+                                dst[0] = '\0';
+                                return -1;
+                            }
+                            seq_end = nxt.end;
+                        }
                         pos = seq_end;
                         after_addr = 0;
+                        after_road_kw = 0;
                         after_slash_num = 0;
                         prev_was_num = 1;
                         has_prev = 0;
@@ -1542,6 +3226,14 @@ int cpvn_normalize_vn_spoken_numbers(const char *src, char *dst, size_t dst_cap)
         }
 
         after_addr = (cpvn_is_single_addr_kw(&cur) || (has_prev && ws_gap && cpvn_is_pair_addr_kw(&prev_tok, &cur)));
+        after_road_kw = ((cur.low_ok && (strcmp(cur.low, "ql") == 0 || strcmp(cur.low, "tl") == 0)) ||
+                         (has_prev && ws_gap && prev_tok.low_ok && cur.low_ok &&
+                          ((strcmp(prev_tok.low, "quoc") == 0 && strcmp(cur.low, "lo") == 0) ||
+                           (strcmp(prev_tok.low, "quốc") == 0 && strcmp(cur.low, "lộ") == 0) ||
+                           (strcmp(prev_tok.low, "tinh") == 0 && strcmp(cur.low, "lo") == 0) ||
+                           (strcmp(prev_tok.low, "tỉnh") == 0 && strcmp(cur.low, "lộ") == 0) ||
+                           (strcmp(prev_tok.low, "cao") == 0 && strcmp(cur.low, "toc") == 0) ||
+                           (strcmp(prev_tok.low, "cao") == 0 && strcmp(cur.low, "tốc") == 0))));
         after_slash_num = 0;
         prev_was_num = cpvn_is_arabic_digits(&cur);
         prev_tok = cur;

@@ -140,3 +140,19 @@ The root `Makefile` aggregates `SUBPROJECTS = tweak daemon`, creates `/usr/bin/c
 ### Vietnamese Music Parser & Spoken-Number Normalization
 - Added accented and unaccented longest-match-first music prefixes (`mở/phát/nghe/bật bài hát`, `ca khúc`, `bản nhạc`, `cho (tôi) nghe`, `mở/phát/bật cho tôi`, `mở giúp`, `tìm bài/nhạc`, `hát bài`, trailing `phát`/`nghe`), plus up to 3 passes of leading filler cleanup (`của`, `bài hát`, `bài`, `ca khúc`, `nhạc`, `ca sĩ`, `giúp tôi`, `cho tôi`).
 - `cpvn_normalize_vn_spoken_numbers()` normalizes `linh`/`lẻ` hundreds, thousands, `trăm`/`rưỡi`/`mươi`/`mười` compounds, context-gated address numbers, and sub-address slash connectors (`xuyệt`/`xẹt`/`sẹt`/`gạch chéo` -> `/`) on `NAVIGATE` queries while preserving proper place names (`Hai Bà Trưng`, `Ba Đình`, `Ngã Tư Sở`, etc.).
+
+---
+
+## `v0.4.0` Architecture (Tier 1 Smart Vietnamese NLU & New Driving Commands)
+
+### Multi-Stage Pure-C99 NLU (`core/vn_voice_core.{h,c}`)
+- **Stage A (Leading Wrapper Stripping):** Up to 4 iterative passes removing wake words, polite lead-ins, and desire/request lead-ins while preserving `cho nghe ...`, `cho anh bài ...`, `cho anh về nhà`, and `cho anh tới ...`.
+- **Stage B (Intent-Aware Trailing Stripping):** Strips conversational suffixes aggressively for exact commands, safely for `NAVIGATE` (protecting `Đông Anh`, `Ba Vì`), and minimally for music (protecting titles ending in `Đi`, `Cho Anh`, `Em`, `Anh`, plus trailing `trên/bằng/ở YouTube [Music]` platform overrides).
+- **Stage C & D (Intent Rules & Content Extraction):** Adds `OPEN_APP`, `GO_HOME`, `VOLUME_UP`, `VOLUME_DOWN`, `VOLUME_MUTE`, `VOLUME_UNMUTE`, `VOLUME_SET` (0..100), `QUERY_TIME`, and `QUERY_DATE`; expands `NAV_STOP`, `MEDIA_*`, flexible/direction navigation prefixes, nearby POI queries, verb-less music starters, smart genre/mood preservation (`mở nhạc không lời` -> `nhạc không lời`), and fixes `cpvn_clean_music_query()` to preserve `cho tôi`/`cho anh` inside song titles.
+- **Spoken-Number Expansion:** Adds chained slashes (`1 linh 5 xuyệt 2 xuyệt 3` -> `105/2/3`), `gạch chéo`/`xẹt`/`trên` -> `/`, compact hundreds (`một trăm mốt` -> `110`, `một trăm rưỡi` -> `150`), and administrative/road cues (`Quận một`, `Phường mười hai`, `Vành đai ba`, `Quốc lộ một A`, `số hai ba tư`, `ngõ hai bốn`), while protecting proper nouns.
+- **Exclusion:** Phone call intents (`gọi ...`, `call ...`) are strictly excluded (`UNKNOWN`, no `tel://`).
+
+### New IPC Bridges, Volume, Dynamic Time/Date & Prefs Customization
+- `tweak/CarPlayVNVoiceProbe.m` adds atomic `O_NOFOLLOW` + Darwin notify `.ack` handlers for `com.hoan.carplayvnvoice.carplay_openapp` (including `__carbridge_ytm__`, `__carbridge_yt__`, `__auto_tpms__`) and `com.hoan.carplayvnvoice.carplay_gohome` (`CAREvent` type 1 `CPVNGoHome`).
+- `daemon/CPVNVoiceEngine.m` adds empty-by-default `stt_replacements`, `place_aliases`, `app_aliases`, and `volume_step` (`0.05..0.50`, default `0.15`), runtime `AVSystemController` volume control after audio-session deactivation (saving `lastNonZeroVolume` for unmute), and offline Vietnamese `QUERY_TIME`/`QUERY_DATE` with dynamic HUD title + `AVSpeechSynthesizer` output.
+- Bundles 17 matching `vi-VN-HoaiMyNeural` 24 kHz mono AAC `.m4a` clips (`open_app`, `go_home`, `volume_up`, `volume_down`, `volume_mute`, `volume_unmute`, `volume_set` added in `v0.4.0`).
