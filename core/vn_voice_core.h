@@ -66,11 +66,36 @@ int cpvn_build_ytm_search_body(const char *query, int songs_only, char *dst, siz
 int cpvn_extract_first_video_id(const char *json, char *video_id_out, size_t cap);
 
 /*
- * Build YouTube Music watch URL: youtubemusic://watch?v=<id>
+ * Normalize unambiguous Vietnamese spoken numbers in a UTF-8 string while
+ * preserving diacritics and capitalization of non-number words.
+ * Converts linh/le/tram/nghin/muoi compounds, context-gated address numbers,
+ * and sub-address slash connectors (xuyet/xet/set/gach cheo -> '/').
+ * Proper place names without number structure or address cue stay untouched.
+ * Returns written byte count (excluding NUL), or -1 on error / tiny buffer.
+ */
+int cpvn_normalize_vn_spoken_numbers(const char *src, char *dst, size_t dst_cap);
+
+/*
+ * Build YouTube Music watch URL: youtubemusic://music.youtube.com/watch?v=<id>
  * Validates video_id is exactly 11 chars matching [A-Za-z0-9_-].
  * Returns written byte count (excluding NUL), or -1 on invalid id / tiny buffer.
  */
 int cpvn_build_ytm_watch_url(const char *video_id, char *dst, size_t dst_cap);
+
+/*
+ * Build YouTube Music AppLink URL:
+ *   use_vnd_scheme != 0 -> vnd.youtube.music://music.youtube.com/watch?v=<id>...
+ *   use_vnd_scheme == 0 -> youtubemusic://music.youtube.com/watch?v=<id>...
+ *   include_radio_list != 0 appends &list=RDAMVM<id>&feature=applinks
+ *   include_radio_list == 0 appends &feature=applinks
+ * Validates video_id is exactly 11 chars matching [A-Za-z0-9_-].
+ * Returns written byte count (excluding NUL), or -1 on invalid id / tiny buffer.
+ */
+int cpvn_build_ytm_applink_url(const char *video_id,
+                               int use_vnd_scheme,
+                               int include_radio_list,
+                               char *dst,
+                               size_t dst_cap);
 
 /*
  * Build YouTube watch URL: youtube://watch?v=<id>
@@ -78,6 +103,18 @@ int cpvn_build_ytm_watch_url(const char *video_id, char *dst, size_t dst_cap);
  * Returns written byte count (excluding NUL), or -1 on invalid id / tiny buffer.
  */
 int cpvn_build_yt_watch_url(const char *video_id, char *dst, size_t dst_cap);
+
+/*
+ * Build YouTube AppLink URL:
+ *   use_vnd_scheme != 0 -> vnd.youtube://www.youtube.com/watch?v=<id>&feature=applinks
+ *   use_vnd_scheme == 0 -> youtube://watch?v=<id>
+ * Validates video_id is exactly 11 chars matching [A-Za-z0-9_-].
+ * Returns written byte count (excluding NUL), or -1 on invalid id / tiny buffer.
+ */
+int cpvn_build_yt_applink_url(const char *video_id,
+                              int use_vnd_scheme,
+                              char *dst,
+                              size_t dst_cap);
 
 #ifdef __cplusplus
 }

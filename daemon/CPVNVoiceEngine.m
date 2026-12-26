@@ -21,7 +21,7 @@
 #define M_PI 3.14159265358979323846
 #endif
 
-NSString *const CPVNVersionString = @"0.3.1";
+NSString *const CPVNVersionString = @"0.3.2";
 NSString *const CPVNPrefsPath = @"/var/jb/var/mobile/Library/Preferences/com.hoan.carplayvnvoice.plist";
 NSString *const CPVNStatePath = @"/var/jb/tmp/carplay-vn-voice-state.json";
 NSString *const CPVNLogPath = @"/var/jb/tmp/carplay-vn-voice-daemon.log";
@@ -249,7 +249,9 @@ static NSString *CPVNAllowedScheme(NSString *urlStr) {
     NSString *lower = [urlStr lowercaseString];
     if ([lower hasPrefix:@"comgooglemaps://"]) return @"comgooglemaps";
     if ([lower hasPrefix:@"maps://"]) return @"maps";
+    if ([lower hasPrefix:@"vnd.youtube.music://"]) return @"vnd.youtube.music";
     if ([lower hasPrefix:@"youtubemusic://"]) return @"youtubemusic";
+    if ([lower hasPrefix:@"vnd.youtube://"]) return @"vnd.youtube";
     if ([lower hasPrefix:@"youtube://"]) return @"youtube";
     return nil;
 }
@@ -594,8 +596,8 @@ typedef NS_ENUM(NSInteger, CPVNVoiceState) {
             v = dict[@"ytm_route_mode"];
             if ([v isKindOfClass:[NSString class]]) {
                 NSString *m = [[(NSString *)v stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]] lowercaseString];
-                if ([m isEqualToString:@"carbridge"] || [m isEqualToString:@"phone_only"] ||
-                    [m isEqualToString:@"carplay_native"]) {
+                if ([m isEqualToString:@"carbridge"] || [m isEqualToString:@"carbridge_dual"] ||
+                    [m isEqualToString:@"phone_only"] || [m isEqualToString:@"carplay_native"]) {
                     strlcpy(cfg.ytmRouteMode, m.UTF8String, sizeof(cfg.ytmRouteMode));
                 }
             }
@@ -757,7 +759,9 @@ typedef NS_ENUM(NSInteger, CPVNVoiceState) {
         @"url_schemes": @{
             @"comgooglemaps": @(CPVNCanOpenSchemeViaWorkspace(@"comgooglemaps")),
             @"maps": @(CPVNCanOpenSchemeViaWorkspace(@"maps")),
+            @"vnd.youtube.music": @(CPVNCanOpenSchemeViaWorkspace(@"vnd.youtube.music")),
             @"youtubemusic": @(CPVNCanOpenSchemeViaWorkspace(@"youtubemusic")),
+            @"vnd.youtube": @(CPVNCanOpenSchemeViaWorkspace(@"vnd.youtube")),
             @"youtube": @(CPVNCanOpenSchemeViaWorkspace(@"youtube"))
         },
         @"daemon_state": [self readDaemonState],
@@ -1367,8 +1371,14 @@ typedef NS_ENUM(NSInteger, CPVNVoiceState) {
         return @{ @"ok": @NO, @"method": @"none", @"reason": @"invalid_url" };
     }
 
-    BOOL isYTM = ([scheme isEqualToString:@"youtubemusic"] || [scheme isEqualToString:@"youtube"]);
+    BOOL isYTM = ([scheme isEqualToString:@"youtubemusic"] ||
+                  [scheme isEqualToString:@"vnd.youtube.music"] ||
+                  [scheme isEqualToString:@"youtube"] ||
+                  [scheme isEqualToString:@"vnd.youtube"]);
     if (isYTM) {
+        NSString *focusScheme = ([scheme isEqualToString:@"youtube"] || [scheme isEqualToString:@"vnd.youtube"])
+            ? @"youtube"
+            : @"youtubemusic";
         CPVNConfig cfg = [self loadConfig];
         NSString *routeMode = [NSString stringWithUTF8String:cfg.ytmRouteMode] ?: @"carbridge";
         if ([routeMode isEqualToString:@"phone_only"]) {
@@ -1377,7 +1387,7 @@ typedef NS_ENUM(NSInteger, CPVNVoiceState) {
             return res;
         }
         if ([routeMode isEqualToString:@"carbridge"]) {
-            /* Step A: explicit ytm_carbridge_bundle_id if configured */
+            /* Step 1: explicit ytm_carbridge_bundle_id if configured */
             NSString *explicitCB = [NSString stringWithUTF8String:cfg.ytmCarBridgeBundleID] ?: @"";
             if (explicitCB.length > 0) {
                 NSDictionary *cbDash = [self dispatchURLStringViaCarPlay:urlStr scheme:scheme preferredBundle:explicitCB];
@@ -1387,18 +1397,36 @@ typedef NS_ENUM(NSInteger, CPVNVoiceState) {
                     return res;
                 }
             }
-            /* Step B: launch full jailbroken YTM/YT on iPhone so audio plays cleanly */
+            /* Step 2: deliver URL directly to CarBridge-bridged scene via CARDashboard (works while iPhone is locked) */
+            NSDictionary *cbAuto = [self dispatchURLStringViaCarPlay:urlStr scheme:scheme preferredBundle:@"__carbridge__"];
+            if (cbAuto && [cbAuto[@"ok"] boolValue]) {
+                NSMutableDictionary *res = [cbAuto mutableCopy];
+                res[@"ytm_route_mode"] = routeMode;
+                return res;
+            }
+            /* Step 3: fallback to phone openURL + CarBridge focus (e.g. CarPlay disconnected or app not bridged) */
             NSMutableDictionary *phoneRes = [[self dispatchURLOnPhone:url scheme:scheme] mutableCopy];
             phoneRes[@"ytm_route_mode"] = routeMode;
-            /* Step C: focus CarBridge clone or Portal on CarPlay display (never stock native template) */
             if ([phoneRes[@"ok"] boolValue] && cfg.ytmOpenCarBridgePortal) {
                 usleep(250000);
-                NSDictionary *focusRes = [self requestCarPlayFocusForScheme:scheme];
+                NSDictionary *focusRes = [self requestCarPlayFocusForScheme:focusScheme];
                 phoneRes[@"carplay_focus"] = focusRes;
             }
             return phoneRes;
         }
-        /* carplay_native: fall through to v0.2.3 native CARDashboard first */
+        if ([routeMode isEqualToString:@"carbridge_dual"]) {
+            NSMutableDictionary *phoneRes = [[self dispatchURLOnPhone:url scheme:scheme] mutableCopy];
+            phoneRes[@"ytm_route_mode"] = routeMode;
+            if ([phoneRes[@"ok"] boolValue]) {
+                usleep(200000);
+                NSDictionary *cbAuto = [self dispatchURLStringViaCarPlay:urlStr scheme:scheme preferredBundle:@"__carbridge__"];
+                if (cbAuto) {
+                    phoneRes[@"carplay_openurl"] = cbAuto;
+                }
+            }
+            return phoneRes;
+        }
+        /* carplay_native: fall through to native CARDashboard first */
     }
 
     /* Native CarPlay CARDashboard bridge first (always used for comgooglemaps:// and maps://) */
@@ -1730,26 +1758,33 @@ static void CPVNErrorHudAndVoice(NSString *reason, NSString **outHudTitle, NSStr
     if (outSpeakText) *outSpeakText = speakText;
 }
 
-/* ---- Intent execution (shared by daemon + CLI dry-run/exec) ---- */
-- (NSDictionary<NSString *, id> *)executeUtterance:(NSString *)utterance dryRun:(BOOL)dryRun {
+/* ---- Intent execution (split into prepare vs dispatch for clean audio-session release) ---- */
+- (NSMutableDictionary<NSString *, id> *)prepareUtterance:(NSString *)utterance
+                                              outIntent:(cpvn_intent_t *)outIntent
+                                          outDeferAudio:(BOOL *)outDeferAudio
+                                               outQuery:(NSString **)outQuery {
+    if (outIntent) *outIntent = CPVN_INTENT_UNKNOWN;
+    if (outDeferAudio) *outDeferAudio = NO;
+    if (outQuery) *outQuery = @"";
+
     cpvn_command_t cmd;
     memset(&cmd, 0, sizeof(cmd));
     if (!utterance || cpvn_parse_command(utterance.UTF8String, &cmd) != 0) {
-        return @{
+        return [@{
             @"ok": @NO,
             @"intent": @"UNKNOWN",
-            @"dry_run": @(dryRun),
             @"reason": @"invalid_utterance"
-        };
+        } mutableCopy];
     }
 
+    if (outIntent) *outIntent = cmd.intent;
     NSString *intentName = [NSString stringWithUTF8String:cpvn_intent_name(cmd.intent)] ?: @"UNKNOWN";
     NSString *query = [NSString stringWithUTF8String:cmd.query] ?: @"";
+    if (outQuery) *outQuery = query;
     NSUInteger queryBytes = strlen(cmd.query);
     NSMutableDictionary<NSString *, id> *res = [NSMutableDictionary dictionary];
     res[@"intent"] = intentName;
     res[@"query_bytes"] = @(queryBytes);
-    res[@"dry_run"] = @(dryRun);
     res[@"resolved_url"] = [NSNull null];
     res[@"video_id"] = [NSNull null];
 
@@ -1763,13 +1798,7 @@ static void CPVNErrorHudAndVoice(NSString *reason, NSString **outHudTitle, NSStr
             }
             NSString *urlStr = [NSString stringWithUTF8String:urlBuf];
             res[@"resolved_url"] = urlStr ?: [NSNull null];
-            if (dryRun) {
-                res[@"ok"] = @YES;
-                return res;
-            }
-            NSDictionary *disp = [self dispatchURLString:urlStr];
-            res[@"ok"] = disp[@"ok"] ?: @NO;
-            res[@"dispatch"] = disp;
+            res[@"ok"] = @YES;
             return res;
         }
 
@@ -1785,22 +1814,20 @@ static void CPVNErrorHudAndVoice(NSString *reason, NSString **outHudTitle, NSStr
                 res[@"reason"] = @"video_not_found";
                 return res;
             }
-            char urlBuf[128];
-            if (cpvn_build_ytm_watch_url(videoId.UTF8String, urlBuf, sizeof(urlBuf)) <= 0) {
+            BOOL hasVndYtm = CPVNCanOpenSchemeViaWorkspace(@"vnd.youtube.music");
+            char urlBuf[256];
+            if (cpvn_build_ytm_applink_url(videoId.UTF8String, hasVndYtm ? 1 : 0, 1, urlBuf, sizeof(urlBuf)) <= 0) {
                 res[@"ok"] = @NO;
                 res[@"reason"] = @"ytm_url_build_failed";
                 return res;
             }
+            NSString *schemeStr = hasVndYtm ? @"vnd.youtube.music" : @"youtubemusic";
             NSString *urlStr = [NSString stringWithUTF8String:urlBuf];
+            CPVNAppendLog([NSString stringWithFormat:@"ytm_resolved video_id=%@ scheme=%@ radio=1", videoId, schemeStr]);
             res[@"video_id"] = videoId;
             res[@"resolved_url"] = urlStr ?: [NSNull null];
-            if (dryRun) {
-                res[@"ok"] = @YES;
-                return res;
-            }
-            NSDictionary *disp = [self dispatchURLString:urlStr];
-            res[@"ok"] = disp[@"ok"] ?: @NO;
-            res[@"dispatch"] = disp;
+            res[@"ok"] = @YES;
+            if (outDeferAudio) *outDeferAudio = YES;
             return res;
         }
 
@@ -1813,64 +1840,62 @@ static void CPVNErrorHudAndVoice(NSString *reason, NSString **outHudTitle, NSStr
                 res[@"reason"] = @"video_not_found";
                 return res;
             }
+            BOOL hasVndYt = CPVNCanOpenSchemeViaWorkspace(@"vnd.youtube");
             BOOL hasYouTube = CPVNCanOpenSchemeViaWorkspace(@"youtube");
-            char urlBuf[128];
-            int n = hasYouTube
-                ? cpvn_build_yt_watch_url(videoId.UTF8String, urlBuf, sizeof(urlBuf))
-                : cpvn_build_ytm_watch_url(videoId.UTF8String, urlBuf, sizeof(urlBuf));
+            BOOL hasVndYtm = CPVNCanOpenSchemeViaWorkspace(@"vnd.youtube.music");
+            char urlBuf[256];
+            int n = -1;
+            NSString *schemeStr = @"youtubemusic";
+            int radioFlag = 0;
+            if (hasVndYt) {
+                n = cpvn_build_yt_applink_url(videoId.UTF8String, 1, urlBuf, sizeof(urlBuf));
+                schemeStr = @"vnd.youtube";
+                radioFlag = 0;
+            } else if (hasYouTube) {
+                n = cpvn_build_yt_applink_url(videoId.UTF8String, 0, urlBuf, sizeof(urlBuf));
+                schemeStr = @"youtube";
+                radioFlag = 0;
+            } else {
+                n = cpvn_build_ytm_applink_url(videoId.UTF8String, hasVndYtm ? 1 : 0, 1, urlBuf, sizeof(urlBuf));
+                schemeStr = hasVndYtm ? @"vnd.youtube.music" : @"youtubemusic";
+                radioFlag = 1;
+            }
             if (n <= 0) {
                 res[@"ok"] = @NO;
                 res[@"reason"] = @"yt_url_build_failed";
                 return res;
             }
             NSString *urlStr = [NSString stringWithUTF8String:urlBuf];
+            CPVNAppendLog([NSString stringWithFormat:@"ytm_resolved video_id=%@ scheme=%@ radio=%d", videoId, schemeStr, radioFlag]);
             res[@"video_id"] = videoId;
-            res[@"youtube_installed"] = @(hasYouTube);
+            res[@"youtube_installed"] = @(hasVndYt || hasYouTube);
             res[@"resolved_url"] = urlStr ?: [NSNull null];
-            if (dryRun) {
-                res[@"ok"] = @YES;
-                return res;
-            }
-            NSDictionary *disp = [self dispatchURLString:urlStr];
-            res[@"ok"] = disp[@"ok"] ?: @NO;
-            res[@"dispatch"] = disp;
+            res[@"ok"] = @YES;
+            if (outDeferAudio) *outDeferAudio = YES;
             return res;
         }
 
         case CPVN_INTENT_MEDIA_PAUSE:
             res[@"media_command"] = @(kMRPause);
-            if (dryRun) {
-                res[@"ok"] = @YES;
-                return res;
-            }
-            res[@"ok"] = @([self sendMediaCommand:kMRPause]);
+            res[@"ok"] = @YES;
             return res;
 
         case CPVN_INTENT_MEDIA_PLAY:
             res[@"media_command"] = @(kMRPlay);
-            if (dryRun) {
-                res[@"ok"] = @YES;
-                return res;
-            }
-            res[@"ok"] = @([self sendMediaCommand:kMRPlay]);
+            res[@"ok"] = @YES;
+            if (outDeferAudio) *outDeferAudio = YES;
             return res;
 
         case CPVN_INTENT_MEDIA_NEXT:
             res[@"media_command"] = @(kMRNextTrack);
-            if (dryRun) {
-                res[@"ok"] = @YES;
-                return res;
-            }
-            res[@"ok"] = @([self sendMediaCommand:kMRNextTrack]);
+            res[@"ok"] = @YES;
+            if (outDeferAudio) *outDeferAudio = YES;
             return res;
 
         case CPVN_INTENT_MEDIA_PREV:
             res[@"media_command"] = @(kMRPreviousTrack);
-            if (dryRun) {
-                res[@"ok"] = @YES;
-                return res;
-            }
-            res[@"ok"] = @([self sendMediaCommand:kMRPreviousTrack]);
+            res[@"ok"] = @YES;
+            if (outDeferAudio) *outDeferAudio = YES;
             return res;
 
         case CPVN_INTENT_NAV_STOP:
@@ -1884,6 +1909,65 @@ static void CPVNErrorHudAndVoice(NSString *reason, NSString **outHudTitle, NSStr
             res[@"reason"] = @"unknown_intent";
             return res;
     }
+}
+
+- (void)dispatchPreparedResult:(NSMutableDictionary<NSString *, id> *)res
+                        intent:(cpvn_intent_t)intent {
+    if (!res || ![res[@"ok"] boolValue]) {
+        return;
+    }
+    switch (intent) {
+        case CPVN_INTENT_NAVIGATE:
+        case CPVN_INTENT_PLAY_YTMUSIC:
+        case CPVN_INTENT_PLAY_YOUTUBE: {
+            id rawUrl = res[@"resolved_url"];
+            NSString *urlStr = [rawUrl isKindOfClass:[NSString class]] ? (NSString *)rawUrl : nil;
+            if (!urlStr || urlStr.length == 0) {
+                res[@"ok"] = @NO;
+                res[@"reason"] = @"missing_url";
+                return;
+            }
+            NSDictionary *disp = [self dispatchURLString:urlStr];
+            BOOL dispOk = [disp[@"ok"] boolValue];
+            res[@"ok"] = @(dispOk);
+            res[@"dispatch"] = disp ?: @{};
+            if (!dispOk) {
+                res[@"reason"] = [disp[@"reason"] isKindOfClass:[NSString class]] ? disp[@"reason"] : @"dispatch_failed";
+            }
+            return;
+        }
+
+        case CPVN_INTENT_MEDIA_PAUSE:
+        case CPVN_INTENT_MEDIA_PLAY:
+        case CPVN_INTENT_MEDIA_NEXT:
+        case CPVN_INTENT_MEDIA_PREV: {
+            uint32_t cmdId = [res[@"media_command"] unsignedIntValue];
+            BOOL sent = [self sendMediaCommand:cmdId];
+            res[@"ok"] = @(sent);
+            if (!sent) {
+                res[@"reason"] = @"media_command_failed";
+            }
+            return;
+        }
+
+        case CPVN_INTENT_NAV_STOP:
+        case CPVN_INTENT_UNKNOWN:
+        default:
+            return;
+    }
+}
+
+- (NSDictionary<NSString *, id> *)executeUtterance:(NSString *)utterance dryRun:(BOOL)dryRun {
+    cpvn_intent_t intent = CPVN_INTENT_UNKNOWN;
+    NSMutableDictionary<NSString *, id> *res = [self prepareUtterance:utterance
+                                                            outIntent:&intent
+                                                        outDeferAudio:NULL
+                                                             outQuery:NULL];
+    res[@"dry_run"] = @(dryRun);
+    if (!dryRun && [res[@"ok"] boolValue]) {
+        [self dispatchPreparedResult:res intent:intent];
+    }
+    return res;
 }
 
 /* ---- Timers & mandatory teardown (called strictly on self.workQueue) ---- */
@@ -2099,23 +2183,24 @@ static void CPVNErrorHudAndVoice(NSString *reason, NSString **outHudTitle, NSStr
 
     [self emitHudPhase:@"processing" title:@"Đang xử lý..." subtitle:finalText intent:@"" level:0.0 autoHideMs:0 force:NO];
 
-    NSDictionary *execRes = [self executeUtterance:finalText dryRun:NO];
-    BOOL ok = [execRes[@"ok"] boolValue];
-    NSString *intentName = execRes[@"intent"] ?: @"UNKNOWN";
+    cpvn_intent_t parsedIntent = CPVN_INTENT_UNKNOWN;
+    BOOL deferDispatchForAudio = NO;
     NSString *querySub = @"";
-    {
-        cpvn_command_t hudCmd;
-        memset(&hudCmd, 0, sizeof(hudCmd));
-        if (finalText.UTF8String && cpvn_parse_command(finalText.UTF8String, &hudCmd) == 0 && hudCmd.query[0] != '\0') {
-            querySub = [NSString stringWithUTF8String:hudCmd.query] ?: @"";
-        }
-    }
-    if (querySub.length == 0 && (!ok || [intentName isEqualToString:@"NAVIGATE"] || [intentName isEqualToString:@"PLAY_YTMUSIC"] || [intentName isEqualToString:@"PLAY_YOUTUBE"])) {
+    NSMutableDictionary<NSString *, id> *execRes = [self prepareUtterance:finalText
+                                                                outIntent:&parsedIntent
+                                                            outDeferAudio:&deferDispatchForAudio
+                                                                 outQuery:&querySub];
+    BOOL prepOk = [execRes[@"ok"] boolValue];
+    NSString *intentName = execRes[@"intent"] ?: @"UNKNOWN";
+    if (querySub.length == 0 && (!prepOk || [intentName isEqualToString:@"NAVIGATE"] || [intentName isEqualToString:@"PLAY_YTMUSIC"] || [intentName isEqualToString:@"PLAY_YOUTUBE"])) {
         querySub = finalText;
     }
-    long latencyMs = (long)llround((CPVNMonotonicSeconds() - self.sessionStartMono) * 1000.0);
 
-    if (ok) {
+    BOOL ok = prepOk;
+    if (prepOk && deferDispatchForAudio) {
+        /* Music & playback commands: emit HUD + chime + voice confirmation FIRST,
+         * then completely release CarPlay AVAudioSession BEFORE dispatching URL/media command
+         * so YouTube Music playback start is never interrupted by the daemon's own prompt. */
         NSString *hudTitle = nil;
         NSString *voiceKey = nil;
         NSString *speakText = nil;
@@ -2128,27 +2213,58 @@ static void CPVNErrorHudAndVoice(NSString *reason, NSString **outHudTitle, NSStr
             self.audioPlayer = nil;
         }
         [self playVoiceConfirmationKey:voiceKey fallbackText:speakText config:&cfg maxWaitSec:2.8];
+        [self deactivateAudioSessionLocked];
+        usleep(80000);
+        [self dispatchPreparedResult:execRes intent:parsedIntent];
+        ok = [execRes[@"ok"] boolValue];
+        if (!ok) {
+            NSString *errReason = [execRes[@"reason"] isKindOfClass:[NSString class]] ? (NSString *)execRes[@"reason"] : @"exec_failed";
+            NSString *errTitle = nil;
+            NSString *errVoiceKey = nil;
+            NSString *errSpeak = nil;
+            CPVNErrorHudAndVoice(errReason, &errTitle, &errVoiceKey, &errSpeak);
+            [self emitHudPhase:@"error" title:errTitle subtitle:querySub intent:intentName level:0.0 autoHideMs:2200 force:NO];
+        }
     } else {
-        NSString *errReason = [execRes[@"reason"] isKindOfClass:[NSString class]] ? (NSString *)execRes[@"reason"] : @"exec_failed";
-        NSString *errTitle = nil;
-        NSString *errVoiceKey = nil;
-        NSString *errSpeak = nil;
-        CPVNErrorHudAndVoice(errReason, &errTitle, &errVoiceKey, &errSpeak);
-        [self emitHudPhase:@"error" title:errTitle subtitle:querySub intent:intentName level:0.0 autoHideMs:2200 force:NO];
-        [self playChimeFreq1:440.0 freq2:330.0 duration:0.20];
-        usleep(220000);
-        if (self.audioPlayer) {
-            [self.audioPlayer stop];
-            self.audioPlayer = nil;
+        if (prepOk) {
+            [self dispatchPreparedResult:execRes intent:parsedIntent];
+            ok = [execRes[@"ok"] boolValue];
         }
-        if ([errReason isEqualToString:@"unknown_intent"] ||
-            [errReason isEqualToString:@"invalid_utterance"] ||
-            [errReason isEqualToString:@"video_not_found"]) {
-            [self playVoiceConfirmationKey:errVoiceKey fallbackText:errSpeak config:&cfg maxWaitSec:2.8];
+        if (ok) {
+            NSString *hudTitle = nil;
+            NSString *voiceKey = nil;
+            NSString *speakText = nil;
+            CPVNIntentHudAndVoice(intentName, &hudTitle, &voiceKey, &speakText);
+            [self emitHudPhase:@"result" title:hudTitle subtitle:querySub intent:intentName level:0.0 autoHideMs:2000 force:NO];
+            [self playChimeFreq1:1046.0 freq2:1318.0 duration:0.16];
+            usleep(180000);
+            if (self.audioPlayer) {
+                [self.audioPlayer stop];
+                self.audioPlayer = nil;
+            }
+            [self playVoiceConfirmationKey:voiceKey fallbackText:speakText config:&cfg maxWaitSec:2.8];
+        } else {
+            NSString *errReason = [execRes[@"reason"] isKindOfClass:[NSString class]] ? (NSString *)execRes[@"reason"] : @"exec_failed";
+            NSString *errTitle = nil;
+            NSString *errVoiceKey = nil;
+            NSString *errSpeak = nil;
+            CPVNErrorHudAndVoice(errReason, &errTitle, &errVoiceKey, &errSpeak);
+            [self emitHudPhase:@"error" title:errTitle subtitle:querySub intent:intentName level:0.0 autoHideMs:2200 force:NO];
+            [self playChimeFreq1:440.0 freq2:330.0 duration:0.20];
+            usleep(220000);
+            if (self.audioPlayer) {
+                [self.audioPlayer stop];
+                self.audioPlayer = nil;
+            }
+            if ([errReason isEqualToString:@"unknown_intent"] ||
+                [errReason isEqualToString:@"invalid_utterance"] ||
+                [errReason isEqualToString:@"video_not_found"]) {
+                [self playVoiceConfirmationKey:errVoiceKey fallbackText:errSpeak config:&cfg maxWaitSec:2.8];
+            }
         }
+        [self deactivateAudioSessionLocked];
     }
-
-    [self deactivateAudioSessionLocked];
+    long latencyMs = (long)llround((CPVNMonotonicSeconds() - self.sessionStartMono) * 1000.0);
     self.sessionFinishing = NO;
     self.state = CPVNVoiceStateIdle;
 

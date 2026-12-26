@@ -133,6 +133,63 @@ static void test_youtube_and_music_intents(void) {
     check_parse("BẬT NHẠC Nơi này có anh", CPVN_INTENT_PLAY_YTMUSIC, "Nơi này có anh", "ytm accented bat nhac with query");
     check_parse("  bật   nhạc   bolero...  ", CPVN_INTENT_PLAY_YTMUSIC, "bolero", "ytm bat nhac multi-space & punct");
     check_parse("“bật bài Em của ngày hôm qua”", CPVN_INTENT_PLAY_YTMUSIC, "Em của ngày hôm qua", "ytm bat bai curly quotes");
+
+    /* v0.3.2 natural music prefixes (longest-match first) & query cleanup */
+    check_parse("mở bài hát Đợi bờ", CPVN_INTENT_PLAY_YTMUSIC, "Đợi bờ", "ytm mo bai hat accented");
+    check_parse("mo bai hat doi bo", CPVN_INTENT_PLAY_YTMUSIC, "doi bo", "ytm mo bai hat unaccented");
+    check_parse("phát bài hát Lạc trôi", CPVN_INTENT_PLAY_YTMUSIC, "Lạc trôi", "ytm phat bai hat accented");
+    check_parse("phat bai hat lac troi", CPVN_INTENT_PLAY_YTMUSIC, "lac troi", "ytm phat bai hat unaccented");
+    check_parse("nghe bài hát Đợi bờ", CPVN_INTENT_PLAY_YTMUSIC, "Đợi bờ", "ytm nghe bai hat accented");
+    check_parse("nghe bai hat doi bo", CPVN_INTENT_PLAY_YTMUSIC, "doi bo", "ytm nghe bai hat unaccented");
+    check_parse("bật bài hát Đợi bờ", CPVN_INTENT_PLAY_YTMUSIC, "Đợi bờ", "ytm bat bai hat accented");
+    check_parse("bat bai hat doi bo", CPVN_INTENT_PLAY_YTMUSIC, "doi bo", "ytm bat bai hat unaccented");
+    check_parse("mở ca khúc Đợi bờ", CPVN_INTENT_PLAY_YTMUSIC, "Đợi bờ", "ytm mo ca khuc accented");
+    check_parse("mo ca khuc doi bo", CPVN_INTENT_PLAY_YTMUSIC, "doi bo", "ytm mo ca khuc unaccented");
+    check_parse("phát ca khúc Đợi bờ", CPVN_INTENT_PLAY_YTMUSIC, "Đợi bờ", "ytm phat ca khuc");
+    check_parse("nghe ca khúc Đợi bờ", CPVN_INTENT_PLAY_YTMUSIC, "Đợi bờ", "ytm nghe ca khuc");
+    check_parse("bật ca khúc Đợi bờ", CPVN_INTENT_PLAY_YTMUSIC, "Đợi bờ", "ytm bat ca khuc");
+    check_parse("mở bản nhạc Mùa thu", CPVN_INTENT_PLAY_YTMUSIC, "Mùa thu", "ytm mo ban nhac accented");
+    check_parse("phat ban nhac mua thu", CPVN_INTENT_PLAY_YTMUSIC, "mua thu", "ytm phat ban nhac unaccented");
+    check_parse("nghe bản nhạc Mùa thu", CPVN_INTENT_PLAY_YTMUSIC, "Mùa thu", "ytm nghe ban nhac");
+    check_parse("bat ban nhac mua thu", CPVN_INTENT_PLAY_YTMUSIC, "mua thu", "ytm bat ban nhac");
+    check_parse("cho tôi nghe bài hát Đợi bờ", CPVN_INTENT_PLAY_YTMUSIC, "Đợi bờ", "ytm cho toi nghe bai hat");
+    check_parse("cho toi nghe bai doi bo", CPVN_INTENT_PLAY_YTMUSIC, "doi bo", "ytm cho toi nghe bai");
+    check_parse("cho tôi nghe nhạc Tuấn Hưng", CPVN_INTENT_PLAY_YTMUSIC, "Tuấn Hưng", "ytm cho toi nghe nhac");
+    check_parse("cho toi nghe doi bo", CPVN_INTENT_PLAY_YTMUSIC, "doi bo", "ytm cho toi nghe");
+    check_parse("cho nghe bài hát Đợi bờ", CPVN_INTENT_PLAY_YTMUSIC, "Đợi bờ", "ytm cho nghe bai hat");
+    check_parse("cho nghe bai doi bo", CPVN_INTENT_PLAY_YTMUSIC, "doi bo", "ytm cho nghe bai");
+    check_parse("cho nghe nhac tuan hung", CPVN_INTENT_PLAY_YTMUSIC, "tuan hung", "ytm cho nghe nhac");
+    check_parse("cho nghe doi bo", CPVN_INTENT_PLAY_YTMUSIC, "doi bo", "ytm cho nghe");
+    check_parse("mở cho tôi bài hát Đợi bờ", CPVN_INTENT_PLAY_YTMUSIC, "Đợi bờ", "ytm mo cho toi bai hat");
+    check_parse("mo cho toi bai doi bo", CPVN_INTENT_PLAY_YTMUSIC, "doi bo", "ytm mo cho toi bai");
+    check_parse("mở cho tôi nhạc Tuấn Hưng", CPVN_INTENT_PLAY_YTMUSIC, "Tuấn Hưng", "ytm mo cho toi nhac");
+    check_parse("mở giúp bài hát Đợi bờ", CPVN_INTENT_PLAY_YTMUSIC, "Đợi bờ", "ytm mo giup bai hat");
+    check_parse("mo giup bai doi bo", CPVN_INTENT_PLAY_YTMUSIC, "doi bo", "ytm mo giup bai");
+    check_parse("mở giúp nhạc Tuấn Hưng", CPVN_INTENT_PLAY_YTMUSIC, "Tuấn Hưng", "ytm mo giup nhac");
+    check_parse("phát cho tôi bài hát Đợi bờ", CPVN_INTENT_PLAY_YTMUSIC, "Đợi bờ", "ytm phat cho toi bai hat");
+    check_parse("phat cho toi bai doi bo", CPVN_INTENT_PLAY_YTMUSIC, "doi bo", "ytm phat cho toi bai");
+    check_parse("phát cho tôi nhạc Tuấn Hưng", CPVN_INTENT_PLAY_YTMUSIC, "Tuấn Hưng", "ytm phat cho toi nhac");
+    check_parse("bật cho tôi nhạc Tuấn Hưng", CPVN_INTENT_PLAY_YTMUSIC, "Tuấn Hưng", "ytm bat cho toi nhac");
+    check_parse("bat cho toi bai doi bo", CPVN_INTENT_PLAY_YTMUSIC, "doi bo", "ytm bat cho toi bai");
+    check_parse("tìm bài hát Đợi bờ", CPVN_INTENT_PLAY_YTMUSIC, "Đợi bờ", "ytm tim bai hat");
+    check_parse("tim bai doi bo", CPVN_INTENT_PLAY_YTMUSIC, "doi bo", "ytm tim bai");
+    check_parse("tìm nhạc Tuấn Hưng", CPVN_INTENT_PLAY_YTMUSIC, "Tuấn Hưng", "ytm tim nhac");
+    check_parse("hát bài Đợi bờ", CPVN_INTENT_PLAY_YTMUSIC, "Đợi bờ", "ytm hat bai");
+    check_parse("phat doi bo", CPVN_INTENT_PLAY_YTMUSIC, "doi bo", "ytm bare phat");
+    check_parse("Phát Đợi bờ", CPVN_INTENT_PLAY_YTMUSIC, "Đợi bờ", "ytm bare phat accented");
+    check_parse("nghe doi bo", CPVN_INTENT_PLAY_YTMUSIC, "doi bo", "ytm bare nghe");
+    check_parse("nghe Đợi bờ", CPVN_INTENT_PLAY_YTMUSIC, "Đợi bờ", "ytm bare nghe accented");
+
+    /* Leading filler cleanup (up to 3 passes, never emptying query, never stripping trailing words) */
+    check_parse("mo nhac cua tuan hung", CPVN_INTENT_PLAY_YTMUSIC, "tuan hung", "filler strip cua");
+    check_parse("mở nhạc của ca sĩ Tuấn Hưng", CPVN_INTENT_PLAY_YTMUSIC, "Tuấn Hưng", "filler strip cua ca si");
+    check_parse("mở nhạc bài hát của ca sĩ Tuấn Hưng", CPVN_INTENT_PLAY_YTMUSIC, "Tuấn Hưng", "filler strip 3 passes");
+    check_parse("mở bài giúp tôi Đợi bờ", CPVN_INTENT_PLAY_YTMUSIC, "Đợi bờ", "filler strip giup toi");
+    check_parse("mở bài cho tôi Đợi bờ", CPVN_INTENT_PLAY_YTMUSIC, "Đợi bờ", "filler strip cho toi");
+    check_parse("mở youtube bài hát Đợi bờ", CPVN_INTENT_PLAY_YOUTUBE, "Đợi bờ", "yt filler strip bai hat");
+    check_parse("mở bài bài", CPVN_INTENT_PLAY_YTMUSIC, "bài", "filler never empties query");
+    check_parse("mở bài Đi với", CPVN_INTENT_PLAY_YTMUSIC, "Đi với", "never strip trailing voi");
+    check_parse("mở bài Cứ đi đi", CPVN_INTENT_PLAY_YTMUSIC, "Cứ đi đi", "never strip trailing di");
 }
 
 static void test_media_control_intents(void) {
@@ -203,6 +260,11 @@ static void test_edge_cases_and_bounds(void) {
     check_parse("chi toi den   ", CPVN_INTENT_UNKNOWN, "", "chi toi den prefix without query");
     check_parse("bat nhac", CPVN_INTENT_MEDIA_PLAY, "", "bare bat nhac stays MEDIA_PLAY");
     check_parse("bat nhac a", CPVN_INTENT_PLAY_YTMUSIC, "a", "bat nhac single-char query matches PLAY_YTMUSIC");
+    check_parse("mo", CPVN_INTENT_UNKNOWN, "", "bare mo stays UNKNOWN");
+    check_parse("mo cua", CPVN_INTENT_UNKNOWN, "", "non-music mo cua stays UNKNOWN");
+    check_parse("phat", CPVN_INTENT_UNKNOWN, "", "bare phat stays UNKNOWN");
+    check_parse("nghe", CPVN_INTENT_UNKNOWN, "", "bare nghe stays UNKNOWN");
+    check_parse("phat bai hat   ", CPVN_INTENT_UNKNOWN, "", "phat bai hat without query stays UNKNOWN");
     check_parse("bat nhacnhac", CPVN_INTENT_UNKNOWN, "", "bat nhac boundary check");
     check_parse("di venha", CPVN_INTENT_UNKNOWN, "", "di ve boundary check");
     check_parse("hom nay thoi tiet the nao", CPVN_INTENT_UNKNOWN, "", "unrelated phrase");
@@ -297,15 +359,149 @@ static void test_video_id_and_watch_urls(void) {
     ASSERT_INT_EQ(cpvn_extract_first_video_id(NULL, id, sizeof(id)), -1, "extract NULL json");
 
     ASSERT_TRUE(cpvn_build_ytm_watch_url("AbCdE_1-9xy", url, sizeof(url)) > 0, "ytm watch url ok");
-    ASSERT_STR_EQ(url, "youtubemusic://watch?v=AbCdE_1-9xy", "ytm watch url format");
+    ASSERT_STR_EQ(url, "youtubemusic://music.youtube.com/watch?v=AbCdE_1-9xy", "ytm watch url includes host");
+
+    ASSERT_TRUE(cpvn_build_ytm_applink_url("npFLaV5u3nk", 1, 1, url, sizeof(url)) > 0, "ytm applink vnd radio ok");
+    ASSERT_STR_EQ(url,
+                  "vnd.youtube.music://music.youtube.com/watch?v=npFLaV5u3nk&list=RDAMVMnpFLaV5u3nk&feature=applinks",
+                  "ytm applink vnd radio format");
+
+    ASSERT_TRUE(cpvn_build_ytm_applink_url("npFLaV5u3nk", 1, 0, url, sizeof(url)) > 0, "ytm applink vnd no radio ok");
+    ASSERT_STR_EQ(url,
+                  "vnd.youtube.music://music.youtube.com/watch?v=npFLaV5u3nk&feature=applinks",
+                  "ytm applink vnd no radio format");
+
+    ASSERT_TRUE(cpvn_build_ytm_applink_url("npFLaV5u3nk", 0, 1, url, sizeof(url)) > 0, "ytm applink fallback radio ok");
+    ASSERT_STR_EQ(url,
+                  "youtubemusic://music.youtube.com/watch?v=npFLaV5u3nk&list=RDAMVMnpFLaV5u3nk&feature=applinks",
+                  "ytm applink fallback radio format");
+
+    ASSERT_TRUE(cpvn_build_ytm_applink_url("npFLaV5u3nk", 0, 0, url, sizeof(url)) > 0, "ytm applink fallback no radio ok");
+    ASSERT_STR_EQ(url,
+                  "youtubemusic://music.youtube.com/watch?v=npFLaV5u3nk&feature=applinks",
+                  "ytm applink fallback no radio format");
 
     ASSERT_TRUE(cpvn_build_yt_watch_url("AbCdE_1-9xy", url, sizeof(url)) > 0, "yt watch url ok");
     ASSERT_STR_EQ(url, "youtube://watch?v=AbCdE_1-9xy", "yt watch url format");
 
+    ASSERT_TRUE(cpvn_build_yt_applink_url("AbCdE_1-9xy", 1, url, sizeof(url)) > 0, "yt applink vnd ok");
+    ASSERT_STR_EQ(url,
+                  "vnd.youtube://www.youtube.com/watch?v=AbCdE_1-9xy&feature=applinks",
+                  "yt applink vnd format");
+
+    ASSERT_TRUE(cpvn_build_yt_applink_url("AbCdE_1-9xy", 0, url, sizeof(url)) > 0, "yt applink fallback ok");
+    ASSERT_STR_EQ(url, "youtube://watch?v=AbCdE_1-9xy", "yt applink fallback format");
+
     ASSERT_INT_EQ(cpvn_build_ytm_watch_url("short", url, sizeof(url)), -1, "ytm watch rejects short id");
     ASSERT_INT_EQ(cpvn_build_ytm_watch_url("tooLong12345", url, sizeof(url)), -1, "ytm watch rejects long id");
     ASSERT_INT_EQ(cpvn_build_ytm_watch_url("bad?id=1234", url, sizeof(url)), -1, "ytm watch rejects invalid chars");
+    ASSERT_INT_EQ(cpvn_build_ytm_applink_url("short", 1, 1, url, sizeof(url)), -1, "ytm applink rejects short id");
+    ASSERT_INT_EQ(cpvn_build_ytm_applink_url("npFLaV5u3nk", 1, 1, tiny, sizeof(tiny)), -1, "ytm applink rejects tiny buffer");
+    ASSERT_INT_EQ(cpvn_build_yt_applink_url("bad?id=1234", 1, url, sizeof(url)), -1, "yt applink rejects invalid id");
+    ASSERT_INT_EQ(cpvn_build_yt_applink_url("AbCdE_1-9xy", 1, tiny, sizeof(tiny)), -1, "yt applink rejects tiny buffer");
     ASSERT_INT_EQ(cpvn_build_yt_watch_url("AbCdE_1-9xy", tiny, sizeof(tiny)), -1, "yt watch rejects tiny buffer");
+}
+
+static void check_norm_num(const char *input, const char *expected, const char *label) {
+    char out[CPVN_MAX_QUERY_LEN];
+    int n = cpvn_normalize_vn_spoken_numbers(input, out, sizeof(out));
+    ASSERT_TRUE(n >= 0, label);
+    ASSERT_STR_EQ(out, expected, label);
+}
+
+static void test_vn_spoken_numbers(void) {
+    char tiny[8];
+
+    ASSERT_INT_EQ(cpvn_normalize_vn_spoken_numbers(NULL, tiny, sizeof(tiny)), -1, "norm NULL src");
+    ASSERT_INT_EQ(cpvn_normalize_vn_spoken_numbers("1 linh 5", NULL, sizeof(tiny)), -1, "norm NULL dst");
+    ASSERT_INT_EQ(cpvn_normalize_vn_spoken_numbers("1 linh 5", tiny, 0), -1, "norm zero cap");
+    ASSERT_INT_EQ(cpvn_normalize_vn_spoken_numbers("105 Láng Hạ", tiny, sizeof(tiny)), -1, "norm tiny buf");
+    ASSERT_STR_EQ(tiny, "", "norm tiny buf cleared");
+
+    /* Unambiguous linh/le hundreds */
+    check_norm_num("1 linh 5", "105", "1 linh 5");
+    check_norm_num("1 le 5", "105", "1 le 5");
+    check_norm_num("1 lẻ 5", "105", "1 lẻ 5");
+    check_norm_num("một linh năm", "105", "một linh năm");
+    check_norm_num("một lẻ năm", "105", "một lẻ năm");
+    check_norm_num("mot linh nam", "105", "mot linh nam");
+    check_norm_num("mot le nam", "105", "mot le nam");
+    check_norm_num("một trăm linh năm", "105", "một trăm linh năm");
+    check_norm_num("một trăm lẻ năm", "105", "một trăm lẻ năm");
+    check_norm_num("2 linh 8", "208", "2 linh 8");
+    check_norm_num("ba lẻ tư", "304", "ba lẻ tư");
+    check_norm_num("chín linh chín", "909", "chín linh chín");
+
+    /* Thousands */
+    check_norm_num("một nghìn hai trăm linh năm", "1205", "1205 full");
+    check_norm_num("2 nghìn linh 5", "2005", "2005 short");
+    check_norm_num("một ngàn không trăm linh năm", "1005", "1005 ngan khong tram");
+    check_norm_num("ba nghìn rưỡi", "3500", "3500 ruoi");
+
+    /* tram / muoi / teen compounds */
+    check_norm_num("một trăm rưỡi", "150", "một trăm rưỡi");
+    check_norm_num("một trăm hai mươi lăm", "125", "125 full");
+    check_norm_num("một trăm hai lăm", "125", "125 compact");
+    check_norm_num("1 trăm 25", "125", "1 tram 25");
+    check_norm_num("2 trăm 05", "205", "2 tram 05");
+    check_norm_num("ba trăm", "300", "ba trăm");
+    check_norm_num("một trăm năm", "100 năm", "một trăm năm stays 100 năm");
+    check_norm_num("hai mươi lăm", "25", "hai mươi lăm");
+    check_norm_num("ba mươi tư", "34", "ba mươi tư");
+    check_norm_num("bốn mươi mốt", "41", "bốn mươi mốt");
+    check_norm_num("hai muoi", "20", "hai muoi");
+    check_norm_num("mười lăm", "15", "mười lăm");
+    check_norm_num("muoi lam", "15", "muoi lam");
+    check_norm_num("mười bốn", "14", "mười bốn");
+
+    /* Context-gated address numbers */
+    check_norm_num("số năm", "số 5", "số năm");
+    check_norm_num("so nam", "so 5", "so nam");
+    check_norm_num("ngõ hai lăm", "ngõ 25", "ngõ hai lăm");
+    check_norm_num("số một không năm", "số 105", "số một không năm");
+    check_norm_num("ngõ mười", "ngõ 10", "ngõ mười");
+    check_norm_num("số 1 không 5", "số 105", "số 1 không 5");
+    check_norm_num("ngách ba tư", "ngách 34", "ngách ba tư");
+    check_norm_num("hẻm hai mươi lăm", "hẻm 25", "hẻm hai mươi lăm");
+    check_norm_num("kiệt năm", "kiệt 5", "kiệt năm");
+    check_norm_num("lô bốn", "lô 4", "lô bốn");
+    check_norm_num("tổ sáu", "tổ 6", "tổ sáu");
+    check_norm_num("tầng ba", "tầng 3", "tầng ba");
+    check_norm_num("phòng hai linh tám", "phòng 208", "phòng hai linh tám");
+    check_norm_num("km mười lăm", "km 15", "km mười lăm");
+    check_norm_num("quốc lộ một", "quốc lộ 1", "quốc lộ một");
+    check_norm_num("tỉnh lộ tám", "tỉnh lộ 8", "tỉnh lộ tám");
+    check_norm_num("ql một", "ql 1", "ql một");
+    check_norm_num("tl hai", "tl 2", "tl hai");
+
+    /* Sub-address slash connectors */
+    check_norm_num("1 linh 5 xuyệt 2 Láng Hạ", "105/2 Láng Hạ", "xuyệt slash");
+    check_norm_num("1 linh 5 xuyet 2 Lang Ha", "105/2 Lang Ha", "xuyet slash");
+    check_norm_num("105 xẹt 2 Láng Hạ", "105/2 Láng Hạ", "xẹt slash");
+    check_norm_num("105 sẹt 2 Láng Hạ", "105/2 Láng Hạ", "sẹt slash");
+    check_norm_num("105 gạch chéo 2 Láng Hạ", "105/2 Láng Hạ", "gạch chéo slash");
+    check_norm_num("105 gach cheo 2 Lang Ha", "105/2 Lang Ha", "gach cheo slash");
+    check_norm_num("1 linh 5 xuyệt hai Láng Hạ", "105/2 Láng Hạ", "xuyệt spoken rhs");
+    check_norm_num("10 xuyệt 2 xuyệt 5", "10/2/5", "chained slash");
+
+    /* CRITICAL preservation of proper place names */
+    check_norm_num("Hai Bà Trưng", "Hai Bà Trưng", "preserve Hai Bà Trưng");
+    check_norm_num("Ba Đình", "Ba Đình", "preserve Ba Đình");
+    check_norm_num("Ngã Tư Sở", "Ngã Tư Sở", "preserve Ngã Tư Sở");
+    check_norm_num("Bảy Hiền", "Bảy Hiền", "preserve Bảy Hiền");
+    check_norm_num("Chín Nghĩa", "Chín Nghĩa", "preserve Chín Nghĩa");
+    check_norm_num("Năm Căn", "Năm Căn", "preserve Năm Căn");
+    check_norm_num("Bốn Mùa", "Bốn Mùa", "preserve Bốn Mùa");
+    check_norm_num("Quận 1", "Quận 1", "preserve Quận 1");
+    check_norm_num("số 1 Ba Đình", "số 1 Ba Đình", "preserve số 1 Ba Đình");
+    check_norm_num("số Ba Đình", "số Ba Đình", "preserve số Ba Đình");
+
+    /* End-to-end cpvn_parse_command NAVIGATE integration */
+    check_parse("chỉ đường tới 1 linh 5 Láng Hạ", CPVN_INTENT_NAVIGATE, "105 Láng Hạ", "nav parse 1 linh 5");
+    check_parse("dẫn đường đến một lẻ năm xuyệt hai Láng Hạ", CPVN_INTENT_NAVIGATE, "105/2 Láng Hạ", "nav parse một lẻ năm xuyệt hai");
+    check_parse("đi tới số một không năm ngõ hai lăm Láng Hạ", CPVN_INTENT_NAVIGATE, "số 105 ngõ 25 Láng Hạ", "nav parse compound addr");
+    check_parse("đi đến Hai Bà Trưng", CPVN_INTENT_NAVIGATE, "Hai Bà Trưng", "nav parse preserves Hai Bà Trưng");
+    check_parse("dẫn tôi tới Ngã Tư Sở", CPVN_INTENT_NAVIGATE, "Ngã Tư Sở", "nav parse preserves Ngã Tư Sở");
 }
 
 int main(void) {
@@ -317,6 +513,7 @@ int main(void) {
     test_url_and_gmaps();
     test_ytm_search_body();
     test_video_id_and_watch_urls();
+    test_vn_spoken_numbers();
 
     if (g_tests_failed > 0) {
         fprintf(stderr, "FAILED: %d/%d assertions failed\n", g_tests_failed, g_tests_run);

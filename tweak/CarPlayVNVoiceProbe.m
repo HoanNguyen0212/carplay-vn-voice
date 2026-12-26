@@ -14,7 +14,7 @@
 #import <stdlib.h>
 #import <string.h>
 
-#define CPVN_VERSION "0.3.1"
+#define CPVN_VERSION "0.3.2"
 #define CPVN_CARPLAY_BTN_STEERING 5
 #define CPVN_CARPLAY_BTN_LONGPRESS 6
 
@@ -1173,8 +1173,14 @@ static NSString *cpvn_allowed_scheme_for_url_string(NSString *raw) {
     if ([lower hasPrefix:@"maps://"]) {
         return @"maps";
     }
+    if ([lower hasPrefix:@"vnd.youtube.music://"]) {
+        return @"vnd.youtube.music";
+    }
     if ([lower hasPrefix:@"youtubemusic://"]) {
         return @"youtubemusic";
+    }
+    if ([lower hasPrefix:@"vnd.youtube://"]) {
+        return @"vnd.youtube";
     }
     if ([lower hasPrefix:@"youtube://"]) {
         return @"youtube";
@@ -1413,6 +1419,16 @@ static id cpvn_carplay_app_info_if_allowed(id appLib, SEL appInfoSel, id idMap, 
     return nil;
 }
 
+static id cpvn_resolve_carbridge_target(NSString *rawScheme,
+                                        id appLib,
+                                        SEL appInfoSel,
+                                        BOOL hasAppLib,
+                                        NSDictionary *idMap,
+                                        id envCfg,
+                                        SEL policySel,
+                                        NSString **outBundle,
+                                        const char **outReasonTag);
+
 static void cpvn_handle_carplay_openurl_notify(void) {
     int fd = open(CPVN_CARPLAY_OPENURL_PATH, O_RDONLY | O_NOFOLLOW);
     if (fd < 0) {
@@ -1527,62 +1543,86 @@ static void cpvn_handle_carplay_openurl_notify(void) {
             return;
         }
 
-        NSString *preferredBundle = preferredBundleOverride;
-        if (!preferredBundle || preferredBundle.length == 0) {
+        BOOL requireCarBridge = (preferredBundleOverride && [preferredBundleOverride isEqualToString:@"__carbridge__"]);
+        NSString *preferredBundle = requireCarBridge ? nil : preferredBundleOverride;
+        if (!requireCarBridge && (!preferredBundle || preferredBundle.length == 0)) {
             if ([allowedScheme isEqualToString:@"comgooglemaps"]) {
                 preferredBundle = @"com.google.Maps";
             } else if ([allowedScheme isEqualToString:@"maps"]) {
                 preferredBundle = @"com.apple.Maps";
-            } else if ([allowedScheme isEqualToString:@"youtubemusic"]) {
+            } else if ([allowedScheme isEqualToString:@"youtubemusic"] ||
+                       [allowedScheme isEqualToString:@"vnd.youtube.music"]) {
                 preferredBundle = @"com.google.ios.youtubemusic";
+            } else if ([allowedScheme isEqualToString:@"youtube"] ||
+                       [allowedScheme isEqualToString:@"vnd.youtube"]) {
+                preferredBundle = @"com.google.ios.youtube";
             }
         }
 
         NSString *resolvedBundle = nil;
         id resolvedAppInfo = nil;
         const char *resolvedSrc = "none";
-        if (preferredBundle) {
-            const char *src = NULL;
-            id info = cpvn_carplay_app_info_if_allowed(hasAppLib ? appLib : nil, appInfoSel, idMap, envCfg, policySel, preferredBundle, &src);
-            if (info) {
-                resolvedAppInfo = info;
-                resolvedBundle = preferredBundle;
-                resolvedSrc = src ?: "none";
+        if (requireCarBridge) {
+            /* Strictly resolve a CarBridge-bridged target; NEVER fall back to stock native CarPlay template */
+            resolvedAppInfo = cpvn_resolve_carbridge_target(allowedScheme,
+                                                            appLib,
+                                                            appInfoSel,
+                                                            hasAppLib,
+                                                            idMap,
+                                                            envCfg,
+                                                            policySel,
+                                                            &resolvedBundle,
+                                                            &resolvedSrc);
+            if (!resolvedAppInfo) {
+                cpvn_carplay_openurl_ack(seq, 2ULL);
+                cpvn_log([NSString stringWithFormat:@"CARPLAY_OPENURL seq=%llu scheme=%@ bundle=__carbridge__ ok=0 reason=no_carbridge_target",
+                          (unsigned long long)seq, allowedScheme]);
+                return;
             }
-        }
-        if (!resolvedAppInfo) {
-            id workspace = cpvn_shared_instance(@"LSApplicationWorkspace", @"defaultWorkspace");
-            SEL availSel = NSSelectorFromString(@"applicationsAvailableForOpeningURL:");
-            if (workspace && availSel && [workspace respondsToSelector:availSel]) {
-                NSArray *candidates = ((NSArray *(*)(id, SEL, id))objc_msgSend)(workspace, availSel, url);
-                if ([candidates isKindOfClass:[NSArray class]]) {
-                    SEL bidSel = NSSelectorFromString(@"bundleIdentifier");
-                    for (id proxy in candidates) {
-                        if (!proxy || !bidSel || ![proxy respondsToSelector:bidSel]) {
-                            continue;
-                        }
-                        id bidObj = ((id (*)(id, SEL))objc_msgSend)(proxy, bidSel);
-                        if (![bidObj isKindOfClass:[NSString class]]) {
-                            continue;
-                        }
-                        NSString *bid = (NSString *)bidObj;
-                        const char *src = NULL;
-                        id info = cpvn_carplay_app_info_if_allowed(hasAppLib ? appLib : nil, appInfoSel, idMap, envCfg, policySel, bid, &src);
-                        if (info) {
-                            resolvedAppInfo = info;
-                            resolvedBundle = bid;
-                            resolvedSrc = src ?: "none";
-                            break;
+        } else {
+            if (preferredBundle) {
+                const char *src = NULL;
+                id info = cpvn_carplay_app_info_if_allowed(hasAppLib ? appLib : nil, appInfoSel, idMap, envCfg, policySel, preferredBundle, &src);
+                if (info) {
+                    resolvedAppInfo = info;
+                    resolvedBundle = preferredBundle;
+                    resolvedSrc = src ?: "none";
+                }
+            }
+            if (!resolvedAppInfo) {
+                id workspace = cpvn_shared_instance(@"LSApplicationWorkspace", @"defaultWorkspace");
+                SEL availSel = NSSelectorFromString(@"applicationsAvailableForOpeningURL:");
+                if (workspace && availSel && [workspace respondsToSelector:availSel]) {
+                    NSArray *candidates = ((NSArray *(*)(id, SEL, id))objc_msgSend)(workspace, availSel, url);
+                    if ([candidates isKindOfClass:[NSArray class]]) {
+                        SEL bidSel = NSSelectorFromString(@"bundleIdentifier");
+                        for (id proxy in candidates) {
+                            if (!proxy || !bidSel || ![proxy respondsToSelector:bidSel]) {
+                                continue;
+                            }
+                            id bidObj = ((id (*)(id, SEL))objc_msgSend)(proxy, bidSel);
+                            if (![bidObj isKindOfClass:[NSString class]]) {
+                                continue;
+                            }
+                            NSString *bid = (NSString *)bidObj;
+                            const char *src = NULL;
+                            id info = cpvn_carplay_app_info_if_allowed(hasAppLib ? appLib : nil, appInfoSel, idMap, envCfg, policySel, bid, &src);
+                            if (info) {
+                                resolvedAppInfo = info;
+                                resolvedBundle = bid;
+                                resolvedSrc = src ?: "none";
+                                break;
+                            }
                         }
                     }
                 }
             }
-        }
-        if (!resolvedAppInfo) {
-            cpvn_carplay_openurl_ack(seq, 2ULL);
-            cpvn_log([NSString stringWithFormat:@"CARPLAY_OPENURL seq=%llu scheme=%@ bundle=%@ ok=0 reason=not_carplay_app",
-                      (unsigned long long)seq, allowedScheme, preferredBundle ?: @"none"]);
-            return;
+            if (!resolvedAppInfo) {
+                cpvn_carplay_openurl_ack(seq, 2ULL);
+                cpvn_log([NSString stringWithFormat:@"CARPLAY_OPENURL seq=%llu scheme=%@ bundle=%@ ok=0 reason=not_carplay_app",
+                          (unsigned long long)seq, allowedScheme, preferredBundle ?: @"none"]);
+                return;
+            }
         }
 
         NSDictionary *settings = @{
@@ -2464,6 +2504,184 @@ static void cpvn_carplay_focus_ack(uint64_t seq, uint64_t code) {
     }
 }
 
+static id cpvn_resolve_carbridge_target(NSString *rawScheme,
+                                        id appLib,
+                                        SEL appInfoSel,
+                                        BOOL hasAppLib,
+                                        NSDictionary *idMap,
+                                        id envCfg,
+                                        SEL policySel,
+                                        NSString **outBundle,
+                                        const char **outReasonTag) {
+    NSString *lowerScheme = [rawScheme lowercaseString] ?: @"youtubemusic";
+    BOOL isYT = ([lowerScheme isEqualToString:@"youtube"] || [lowerScheme isEqualToString:@"vnd.youtube"]);
+    NSString *baseScheme = isYT ? @"youtube" : @"youtubemusic";
+    NSString *stockId = isYT ? @"com.google.ios.youtube" : @"com.google.ios.youtubemusic";
+    cpvn_prefs_t prefs = cpvn_load_prefs();
+    NSSet<NSString *> *stockBundles = [NSSet setWithObjects:@"com.google.ios.youtubemusic", @"com.google.ios.youtube", nil];
+    NSString *linkBundleId = [@"com.leftyfl1p.carbridge13.link." stringByAppendingString:stockId];
+    NSString *stockSuffix = [[@"" stringByAppendingFormat:@".%@", stockId] lowercaseString];
+    NSArray *installedApps = cpvn_all_installed_carplay_apps(appLib);
+    id resolvedInfo = nil;
+    NSString *resolvedBundle = nil;
+    const char *reasonTag = "none";
+
+    /* 1. Explicit ytm_carbridge_bundle_id */
+    if (prefs.ytmCarBridgeBundleID[0] != '\0') {
+        NSString *b = [NSString stringWithUTF8String:prefs.ytmCarBridgeBundleID];
+        id info = cpvn_carplay_app_info_if_allowed(hasAppLib ? appLib : nil, appInfoSel, idMap, envCfg, policySel, b, NULL);
+        if (info) {
+            resolvedInfo = info;
+            resolvedBundle = b;
+            reasonTag = "explicit_ytm_carbridge";
+        }
+    }
+
+    /* 2. CarBridge link bundle ID com.leftyfl1p.carbridge13.link.<stockId> */
+    if (!resolvedInfo) {
+        id info = cpvn_carplay_app_info_if_allowed(hasAppLib ? appLib : nil, appInfoSel, idMap, envCfg, policySel, linkBundleId, NULL);
+        if (info) {
+            resolvedInfo = info;
+            resolvedBundle = linkBundleId;
+            reasonTag = "carbridge_link_bundle";
+        }
+    }
+
+    /* 3. Any app in allInstalledApplications matching carbridge+.<stockId> or CBBridged stock app */
+    if (!resolvedInfo && installedApps) {
+        id cbBridgedStockInfo = nil;
+        NSString *cbBridgedStockBundle = nil;
+        for (id info in installedApps) {
+            NSString *bid = cpvn_app_info_bundle_id(info);
+            if (!bid) continue;
+            if (!cpvn_app_info_can_display(envCfg, policySel, info)) continue;
+            NSString *lower = [bid lowercaseString];
+            if ([lower containsString:@"carbridge"] && [lower hasSuffix:stockSuffix]) {
+                resolvedInfo = info;
+                resolvedBundle = bid;
+                reasonTag = "carbridge_installed_match";
+                break;
+            }
+            if (!cbBridgedStockInfo && [bid isEqualToString:stockId] && cpvn_app_info_is_cb_bridged(info)) {
+                cbBridgedStockInfo = info;
+                cbBridgedStockBundle = bid;
+            }
+        }
+        if (!resolvedInfo && cbBridgedStockInfo) {
+            resolvedInfo = cbBridgedStockInfo;
+            resolvedBundle = cbBridgedStockBundle;
+            reasonTag = "carbridge_installed_match";
+        }
+    }
+    if (!resolvedInfo) {
+        id directStock = cpvn_carplay_app_info_if_allowed(hasAppLib ? appLib : nil, appInfoSel, idMap, envCfg, policySel, stockId, NULL);
+        if (directStock && cpvn_app_info_is_cb_bridged(directStock)) {
+            resolvedInfo = directStock;
+            resolvedBundle = stockId;
+            reasonTag = "carbridge_direct_cb_bridged";
+        }
+    }
+
+    /* 4. Any non-stock URL handler for scheme:// (and baseScheme://) via appLib/idMap */
+    if (!resolvedInfo) {
+        NSMutableArray<NSString *> *handlers = [cpvn_url_handler_bundle_ids(lowerScheme) mutableCopy];
+        if (![lowerScheme isEqualToString:baseScheme]) {
+            [handlers addObjectsFromArray:cpvn_url_handler_bundle_ids(baseScheme)];
+        }
+        for (NSString *bid in handlers) {
+            if ([stockBundles containsObject:bid]) {
+                continue;
+            }
+            id info = cpvn_carplay_app_info_if_allowed(hasAppLib ? appLib : nil, appInfoSel, idMap, envCfg, policySel, bid, NULL);
+            if (info) {
+                resolvedInfo = info;
+                resolvedBundle = bid;
+                reasonTag = "non_stock_handler";
+                break;
+            }
+        }
+    }
+
+    /* 5. Explicit carbridge_portal_bundle_id */
+    if (!resolvedInfo && prefs.carBridgePortalBundleID[0] != '\0') {
+        NSString *b = [NSString stringWithUTF8String:prefs.carBridgePortalBundleID];
+        id info = cpvn_carplay_app_info_if_allowed(hasAppLib ? appLib : nil, appInfoSel, idMap, envCfg, policySel, b, NULL);
+        if (info) {
+            resolvedInfo = info;
+            resolvedBundle = b;
+            reasonTag = "explicit_portal";
+        }
+    }
+
+    /* 6. Auto-detected CarBridge Portal (direct ID first, then appLib/idMap excluding .link.) */
+    if (!resolvedInfo) {
+        NSString *directPortal = @"com.leftyfl1p.carbridge13";
+        id info = cpvn_carplay_app_info_if_allowed(hasAppLib ? appLib : nil, appInfoSel, idMap, envCfg, policySel, directPortal, NULL);
+        if (info) {
+            resolvedInfo = info;
+            resolvedBundle = directPortal;
+            reasonTag = "auto_portal";
+        }
+    }
+    if (!resolvedInfo && installedApps) {
+        NSString *bestBid = nil;
+        id bestInfo = nil;
+        for (id info in installedApps) {
+            NSString *bid = cpvn_app_info_bundle_id(info);
+            if (!bid) continue;
+            NSString *lower = [bid lowercaseString];
+            if ([lower containsString:@".link."]) continue;
+            if (![lower containsString:@"carbridge"] && ![lower containsString:@"portal"]) continue;
+            if (!cpvn_app_info_can_display(envCfg, policySel, info)) continue;
+            if (!bestBid || [bid compare:bestBid] == NSOrderedAscending) {
+                bestBid = bid;
+                bestInfo = info;
+            }
+        }
+        if (bestInfo) {
+            resolvedInfo = bestInfo;
+            resolvedBundle = bestBid;
+            reasonTag = "auto_portal";
+        }
+    }
+    if (!resolvedInfo && idMap) {
+        NSArray<NSString *> *allKeys = [[idMap allKeys] sortedArrayUsingSelector:@selector(compare:)];
+        for (NSString *bid in allKeys) {
+            if (![bid isKindOfClass:[NSString class]]) continue;
+            NSString *lower = [bid lowercaseString];
+            if ([lower containsString:@".link."]) continue;
+            if (![lower containsString:@"carbridge"] && ![lower containsString:@"portal"]) continue;
+            id info = idMap[bid];
+            if (info && cpvn_app_info_can_display(envCfg, policySel, info)) {
+                resolvedInfo = info;
+                resolvedBundle = bid;
+                reasonTag = "auto_portal";
+                break;
+            }
+        }
+    }
+
+    /* 7. Stock bundle ONLY if !hasDecl && inPlist (never launch stock native CarPlay template when hasDecl && !CBBridged) */
+    if (!resolvedInfo) {
+        NSMutableSet<NSString *> *bridgedBundles = [NSMutableSet set];
+        (void)cpvn_scan_carbridge_plists(bridgedBundles);
+        id stockInfo = cpvn_carplay_app_info_if_allowed(hasAppLib ? appLib : nil, appInfoSel, idMap, envCfg, policySel, stockId, NULL);
+        if (stockInfo) {
+            BOOL hasDecl = cpvn_app_info_has_carplay_declaration(stockInfo);
+            BOOL inPlist = [bridgedBundles containsObject:stockId];
+            if (!hasDecl && inPlist) {
+                resolvedInfo = stockInfo;
+                resolvedBundle = stockId;
+                reasonTag = "stock_bridged_plist";
+            }
+        }
+    }
+
+    if (outBundle) *outBundle = resolvedBundle;
+    if (outReasonTag) *outReasonTag = reasonTag;
+    return resolvedInfo;
+}
+
 static void cpvn_handle_carplay_focus_notify(void) {
     int fd = open(CPVN_CARPLAY_FOCUS_PATH, O_RDONLY | O_NOFOLLOW);
     if (fd < 0) {
@@ -2499,7 +2717,10 @@ static void cpvn_handle_carplay_focus_notify(void) {
     uint64_t seq = (uint64_t)seqULL;
     NSString *scheme = [[NSString alloc] initWithBytes:(nl + 1) length:(total - (size_t)((nl + 1) - buf)) encoding:NSUTF8StringEncoding] ?: @"youtubemusic";
     scheme = [[scheme stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]] lowercaseString];
-    if (![scheme isEqualToString:@"youtubemusic"] && ![scheme isEqualToString:@"youtube"]) {
+    if (![scheme isEqualToString:@"youtubemusic"] &&
+        ![scheme isEqualToString:@"vnd.youtube.music"] &&
+        ![scheme isEqualToString:@"youtube"] &&
+        ![scheme isEqualToString:@"vnd.youtube"]) {
         cpvn_carplay_focus_ack(seq, 3ULL);
         return;
     }
@@ -2531,155 +2752,17 @@ static void cpvn_handle_carplay_focus_notify(void) {
             return;
         }
 
-        cpvn_prefs_t prefs = cpvn_load_prefs();
-        NSSet<NSString *> *stockBundles = [NSSet setWithObjects:@"com.google.ios.youtubemusic", @"com.google.ios.youtube", nil];
-        NSString *stockId = [scheme isEqualToString:@"youtube"] ? @"com.google.ios.youtube" : @"com.google.ios.youtubemusic";
-        NSString *linkBundleId = [@"com.leftyfl1p.carbridge13.link." stringByAppendingString:stockId];
-        NSString *stockSuffix = [[@"" stringByAppendingFormat:@".%@", stockId] lowercaseString];
-        NSArray *installedApps = cpvn_all_installed_carplay_apps(appLib);
-        id resolvedInfo = nil;
         NSString *resolvedBundle = nil;
         const char *reasonTag = "none";
-
-        /* 1. Explicit ytm_carbridge_bundle_id */
-        if (prefs.ytmCarBridgeBundleID[0] != '\0') {
-            NSString *b = [NSString stringWithUTF8String:prefs.ytmCarBridgeBundleID];
-            id info = cpvn_carplay_app_info_if_allowed(hasAppLib ? appLib : nil, appInfoSel, idMap, envCfg, policySel, b, NULL);
-            if (info) {
-                resolvedInfo = info;
-                resolvedBundle = b;
-                reasonTag = "explicit_ytm_carbridge";
-            }
-        }
-
-        /* 2. CarBridge link bundle ID com.leftyfl1p.carbridge13.link.<stockId> */
-        if (!resolvedInfo) {
-            id info = cpvn_carplay_app_info_if_allowed(hasAppLib ? appLib : nil, appInfoSel, idMap, envCfg, policySel, linkBundleId, NULL);
-            if (info) {
-                resolvedInfo = info;
-                resolvedBundle = linkBundleId;
-                reasonTag = "carbridge_link_bundle";
-            }
-        }
-
-        /* 3. Any app in allInstalledApplications matching carbridge+.<stockId> or CBBridged stock app */
-        if (!resolvedInfo && installedApps) {
-            id cbBridgedStockInfo = nil;
-            NSString *cbBridgedStockBundle = nil;
-            for (id info in installedApps) {
-                NSString *bid = cpvn_app_info_bundle_id(info);
-                if (!bid) continue;
-                if (!cpvn_app_info_can_display(envCfg, policySel, info)) continue;
-                NSString *lower = [bid lowercaseString];
-                if ([lower containsString:@"carbridge"] && [lower hasSuffix:stockSuffix]) {
-                    resolvedInfo = info;
-                    resolvedBundle = bid;
-                    reasonTag = "carbridge_installed_match";
-                    break;
-                }
-                if (!cbBridgedStockInfo && [bid isEqualToString:stockId] && cpvn_app_info_is_cb_bridged(info)) {
-                    cbBridgedStockInfo = info;
-                    cbBridgedStockBundle = bid;
-                }
-            }
-            if (!resolvedInfo && cbBridgedStockInfo) {
-                resolvedInfo = cbBridgedStockInfo;
-                resolvedBundle = cbBridgedStockBundle;
-                reasonTag = "carbridge_installed_match";
-            }
-        }
-
-        /* 4. Any non-stock URL handler for scheme:// via appLib/idMap */
-        if (!resolvedInfo) {
-            NSArray<NSString *> *handlers = cpvn_url_handler_bundle_ids(scheme);
-            for (NSString *bid in handlers) {
-                if ([stockBundles containsObject:bid]) {
-                    continue;
-                }
-                id info = cpvn_carplay_app_info_if_allowed(hasAppLib ? appLib : nil, appInfoSel, idMap, envCfg, policySel, bid, NULL);
-                if (info) {
-                    resolvedInfo = info;
-                    resolvedBundle = bid;
-                    reasonTag = "non_stock_handler";
-                    break;
-                }
-            }
-        }
-
-        /* 5. Explicit carbridge_portal_bundle_id */
-        if (!resolvedInfo && prefs.carBridgePortalBundleID[0] != '\0') {
-            NSString *b = [NSString stringWithUTF8String:prefs.carBridgePortalBundleID];
-            id info = cpvn_carplay_app_info_if_allowed(hasAppLib ? appLib : nil, appInfoSel, idMap, envCfg, policySel, b, NULL);
-            if (info) {
-                resolvedInfo = info;
-                resolvedBundle = b;
-                reasonTag = "explicit_portal";
-            }
-        }
-
-        /* 6. Auto-detected CarBridge Portal (direct ID first, then appLib/idMap excluding .link.) */
-        if (!resolvedInfo) {
-            NSString *directPortal = @"com.leftyfl1p.carbridge13";
-            id info = cpvn_carplay_app_info_if_allowed(hasAppLib ? appLib : nil, appInfoSel, idMap, envCfg, policySel, directPortal, NULL);
-            if (info) {
-                resolvedInfo = info;
-                resolvedBundle = directPortal;
-                reasonTag = "auto_portal";
-            }
-        }
-        if (!resolvedInfo && installedApps) {
-            NSString *bestBid = nil;
-            id bestInfo = nil;
-            for (id info in installedApps) {
-                NSString *bid = cpvn_app_info_bundle_id(info);
-                if (!bid) continue;
-                NSString *lower = [bid lowercaseString];
-                if ([lower containsString:@".link."]) continue;
-                if (![lower containsString:@"carbridge"] && ![lower containsString:@"portal"]) continue;
-                if (!cpvn_app_info_can_display(envCfg, policySel, info)) continue;
-                if (!bestBid || [bid compare:bestBid] == NSOrderedAscending) {
-                    bestBid = bid;
-                    bestInfo = info;
-                }
-            }
-            if (bestInfo) {
-                resolvedInfo = bestInfo;
-                resolvedBundle = bestBid;
-                reasonTag = "auto_portal";
-            }
-        }
-        if (!resolvedInfo && idMap) {
-            NSArray<NSString *> *allKeys = [[idMap allKeys] sortedArrayUsingSelector:@selector(compare:)];
-            for (NSString *bid in allKeys) {
-                if (![bid isKindOfClass:[NSString class]]) continue;
-                NSString *lower = [bid lowercaseString];
-                if ([lower containsString:@".link."]) continue;
-                if (![lower containsString:@"carbridge"] && ![lower containsString:@"portal"]) continue;
-                id info = idMap[bid];
-                if (info && cpvn_app_info_can_display(envCfg, policySel, info)) {
-                    resolvedInfo = info;
-                    resolvedBundle = bid;
-                    reasonTag = "auto_portal";
-                    break;
-                }
-            }
-        }
-
-        /* 7. Stock bundle ONLY if !hasDecl && inPlist (never launch stock native CarPlay template when hasDecl && !CBBridged) */
-        if (!resolvedInfo) {
-            NSMutableSet<NSString *> *bridgedBundles = [NSMutableSet set];
-            (void)cpvn_scan_carbridge_plists(bridgedBundles);
-            id stockInfo = cpvn_carplay_app_info_if_allowed(hasAppLib ? appLib : nil, appInfoSel, idMap, envCfg, policySel, stockId, NULL);
-            if (stockInfo) {
-                BOOL hasDecl = cpvn_app_info_has_carplay_declaration(stockInfo);
-                BOOL inPlist = [bridgedBundles containsObject:stockId];
-                if (!hasDecl && inPlist) {
-                    resolvedInfo = stockInfo;
-                    resolvedBundle = stockId;
-                    reasonTag = "stock_bridged_plist";
-                }
-            }
-        }
+        id resolvedInfo = cpvn_resolve_carbridge_target(scheme,
+                                                        appLib,
+                                                        appInfoSel,
+                                                        hasAppLib,
+                                                        idMap,
+                                                        envCfg,
+                                                        policySel,
+                                                        &resolvedBundle,
+                                                        &reasonTag);
 
         if (!resolvedInfo) {
             cpvn_carplay_focus_ack(seq, 2ULL);
@@ -2876,7 +2959,9 @@ static void cpvn_handle_carplay_dump_notify(int token) {
             @"app_lib_count": @(appLibEntries.count),
             @"apps": apps,
             @"url_handlers": @{
+                @"vnd.youtube.music": cpvn_url_handler_bundle_ids(@"vnd.youtube.music"),
                 @"youtubemusic": cpvn_url_handler_bundle_ids(@"youtubemusic"),
+                @"vnd.youtube": cpvn_url_handler_bundle_ids(@"vnd.youtube"),
                 @"youtube": cpvn_url_handler_bundle_ids(@"youtube"),
                 @"comgooglemaps": cpvn_url_handler_bundle_ids(@"comgooglemaps")
             },

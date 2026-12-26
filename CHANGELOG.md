@@ -2,6 +2,29 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.3.2] - 2026-12-26
+
+### Fixed
+- **YouTube Music / YouTube official iOS AppLink URLs with radio queue (`core/vn_voice_core.c`, `daemon/CPVNVoiceEngine.m`):**
+  - Updated `cpvn_build_ytm_watch_url()` to emit `youtubemusic://music.youtube.com/watch?v=<id>` (fixing missing `music.youtube.com` host).
+  - Added `cpvn_build_ytm_applink_url()` emitting `vnd.youtube.music://music.youtube.com/watch?v=<id>&list=RDAMVM<id>&feature=applinks` (fallback to `youtubemusic://` when `vnd.youtube.music` is unavailable, optional radio queue) and `cpvn_build_yt_applink_url()` emitting `vnd.youtube://www.youtube.com/watch?v=<id>&feature=applinks` (fallback `youtube://watch?v=<id>`).
+  - Allowed `vnd.youtube.music://` and `vnd.youtube://` in both daemon and tweak URL allowlists, probe/dump handlers, and logged non-PII `ytm_resolved video_id=<id> scheme=<scheme> radio=<0|1>`.
+- **Locked-iPhone CarBridge URL delivery (`tweak/CarPlayVNVoiceProbe.m`, `daemon/CPVNVoiceEngine.m`):**
+  - Extracted shared `cpvn_resolve_carbridge_target()` with strict CarBridge priority (including direct `CBBridged` stock lookup and `vnd.youtube.music`/`vnd.youtube` mapping, never launching the unbridged stock native CarPlay template).
+  - Added `preferredBundle` sentinel `__carbridge__` to `CARPLAY_OPENURL` so CarPlay launches the CarBridge-bridged target directly with `CARActivationSettingURL = url` via `CARDashboard handleEvent:` even while the iPhone is locked.
+  - Updated `carbridge` routing order: explicit `ytm_carbridge_bundle_id` -> `CARPLAY_OPENURL` with `__carbridge__` -> fallback `dispatchURLOnPhone` + `CARPLAY_FOCUS`. Added optional `ytm_route_mode` `carbridge_dual`.
+- **Audio session interruption race (`daemon/CPVNVoiceEngine.m`):**
+  - Split intent execution into `prepareUtterance:outIntent:outDeferAudio:outQuery:` and `dispatchPreparedResult:intent:` (preserving `executeUtterance:dryRun:`).
+  - For `PLAY_YTMUSIC`, `PLAY_YOUTUBE`, `MEDIA_PLAY`, `MEDIA_NEXT`, and `MEDIA_PREV`, emit result HUD, play chime + bundled confirmation prompt FIRST, then call `deactivateAudioSessionLocked` (`NotifyOthersOnDeactivation`) + 80 ms settle wait BEFORE dispatching the URL or media command.
+- **Vietnamese music command parser gaps (`core/vn_voice_core.c`):**
+  - Added natural accented and unaccented longest-match-first music prefixes (`mở bài hát`, `phát bài hát`, `nghe bài hát`, `bật bài hát`, `ca khúc`, `bản nhạc`, `cho tôi nghe`, `cho nghe`, `mở cho tôi`, `mở giúp`, `phát cho tôi`, `bật cho tôi`, `tìm bài/nhạc`, `hát bài`, and unambiguous trailing `phát`/`nghe` prefixes while keeping bare `mở` excluded and exact media controls intact).
+  - Added leading filler cleanup (`của`, `bài hát`, `bài`, `ca khúc`, `nhạc`, `ca sĩ`, `giúp tôi`, `cho tôi`, up to 3 passes, non-empty remainder only, preserving trailing words).
+
+### Added
+- **Vietnamese spoken-number normalization for navigation queries (`core/vn_voice_core.c`):**
+  - Added `cpvn_normalize_vn_spoken_numbers()` (called on `NAVIGATE` queries inside `cpvn_parse_command()`), preserving UTF-8 diacritics and capitalization.
+  - Handles unambiguous `linh`/`lẻ` hundreds (`1 linh 5`, `một lẻ năm` -> `105`), thousands (`2 nghìn linh 5` -> `2005`, `một nghìn hai trăm linh năm` -> `1205`), `trăm`/`rưỡi`/`mươi`/`mười` compounds, context-gated compact numbers after address/road keywords (`số`, `ngõ`, `ngách`, `hẻm`, `kiệt`, `lô`, `tổ`, `tầng`, `phòng`, `km`, `quốc lộ`, `tỉnh lộ`, `ql`, `tl`), and sub-address slash connectors (`xuyệt`/`xẹt`/`sẹt`/`gạch chéo` -> `/`), while leaving proper place names (`Hai Bà Trưng`, `Ba Đình`, `Ngã Tư Sở`, `Bảy Hiền`, `Chín Nghĩa`, `Năm Căn`, `Bốn Mùa`, `Quận 1`) untouched.
+
 ## [0.3.1] - 2026-12-25
 
 ### Fixed

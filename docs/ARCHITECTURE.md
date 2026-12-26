@@ -118,3 +118,25 @@ The root `Makefile` aggregates `SUBPROJECTS = tweak daemon`, creates `/usr/bin/c
 
 ### Voice Clip Playback Timeout
 - `playBundledVoiceKey:maxWaitSec:` now waits `clipDuration + 1.40s` clamped to `[2.0, 4.5]` seconds (previously `clipDuration + 0.40s`, capped at `2.8s`) to accommodate CarAudio output wake-up latency.
+
+---
+
+## `v0.3.2` Fixes (AppLink URLs, Locked-iPhone CarBridge Delivery, Audio Release Order, VN Parser & Spoken Numbers)
+
+### Official iOS AppLink URLs
+- `cpvn_build_ytm_watch_url()` now includes `music.youtube.com` (`youtubemusic://music.youtube.com/watch?v=<id>`).
+- `cpvn_build_ytm_applink_url()` builds `vnd.youtube.music://music.youtube.com/watch?v=<id>&list=RDAMVM<id>&feature=applinks` (falling back to `youtubemusic://` when `vnd.youtube.music` is unavailable, optional radio queue). `cpvn_build_yt_applink_url()` builds `vnd.youtube://www.youtube.com/watch?v=<id>&feature=applinks` (fallback `youtube://watch?v=<id>`).
+- Both daemon and tweak allow `vnd.youtube.music://` and `vnd.youtube://`, mapping them to `com.google.ios.youtubemusic` / `com.google.ios.youtube`.
+
+### Locked-iPhone CarBridge URL Delivery
+- `cpvn_resolve_carbridge_target()` unifies strict CarBridge resolution between `CARPLAY_FOCUS` and `CARPLAY_OPENURL` (including direct `CBBridged` stock lookup without ever launching an unbridged stock native CarPlay template).
+- `CARPLAY_OPENURL` supports sentinel `preferredBundle = "__carbridge__"` to deliver `CARActivationSettingURL = url` directly to the CarBridge-bridged target via `CARDashboard handleEvent:` even while the iPhone is locked.
+- `carbridge` routing order: explicit `ytm_carbridge_bundle_id` -> `CARPLAY_OPENURL` (`__carbridge__`) -> fallback `dispatchURLOnPhone` + `CARPLAY_FOCUS`. Optional `ytm_route_mode = "carbridge_dual"` dispatches on phone then opens `__carbridge__` on CarPlay.
+
+### Audio Session Release Ordering
+- Intent execution is split into `prepareUtterance:outIntent:outDeferAudio:outQuery:` and `dispatchPreparedResult:intent:`.
+- For `PLAY_YTMUSIC`, `PLAY_YOUTUBE`, `MEDIA_PLAY`, `MEDIA_NEXT`, and `MEDIA_PREV`, the daemon emits the result HUD, plays the chime + bundled confirmation prompt, calls `deactivateAudioSessionLocked` (`NotifyOthersOnDeactivation`), waits 80 ms, and only then dispatches the URL or media command.
+
+### Vietnamese Music Parser & Spoken-Number Normalization
+- Added accented and unaccented longest-match-first music prefixes (`mở/phát/nghe/bật bài hát`, `ca khúc`, `bản nhạc`, `cho (tôi) nghe`, `mở/phát/bật cho tôi`, `mở giúp`, `tìm bài/nhạc`, `hát bài`, trailing `phát`/`nghe`), plus up to 3 passes of leading filler cleanup (`của`, `bài hát`, `bài`, `ca khúc`, `nhạc`, `ca sĩ`, `giúp tôi`, `cho tôi`).
+- `cpvn_normalize_vn_spoken_numbers()` normalizes `linh`/`lẻ` hundreds, thousands, `trăm`/`rưỡi`/`mươi`/`mười` compounds, context-gated address numbers, and sub-address slash connectors (`xuyệt`/`xẹt`/`sẹt`/`gạch chéo` -> `/`) on `NAVIGATE` queries while preserving proper place names (`Hai Bà Trưng`, `Ba Đình`, `Ngã Tư Sở`, etc.).
