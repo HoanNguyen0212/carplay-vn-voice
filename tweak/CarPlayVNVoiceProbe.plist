@@ -1,1 +1,1 @@
-{ Filter = { Bundles = ( "com.apple.springboard", "com.apple.CarPlayApp" ); }; }
+{ Filter = { Bundles = ( "com.apple.springboard", "com.apple.CarPlayApp", "com.google.ios.youtubemusic" ); }; }

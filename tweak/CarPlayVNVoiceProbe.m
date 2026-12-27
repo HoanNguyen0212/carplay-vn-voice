@@ -14,7 +14,9 @@
 #import <stdlib.h>
 #import <string.h>
 
-#define CPVN_VERSION "0.4.0"
+#include "../core/cpvn_ytm_ipc.h"
+
+#define CPVN_VERSION "0.4.1"
 #define CPVN_CARPLAY_BTN_STEERING 5
 #define CPVN_CARPLAY_BTN_LONGPRESS 6
 
@@ -75,6 +77,7 @@ static char gLogPath[128] = CPVN_PROBE_LOG_TMP;
 static NSString *gProcessName = @"unknown";
 static BOOL gIsSpringBoard = NO;
 static BOOL gIsCarPlayApp = NO;
+static BOOL gIsYouTubeMusic = NO;
 static int gOpenURLNotifyToken = NOTIFY_TOKEN_INVALID;
 static int gCarPlayOpenURLNotifyToken = NOTIFY_TOKEN_INVALID;
 static int gCarPlayOpenURLAckToken = NOTIFY_TOKEN_INVALID;
@@ -3496,17 +3499,662 @@ static void cpvn_install_tweak(void) {
     }
 }
 
+/* ========================================================================
+ * Isolated sandbox-safe YouTube Music in-process bridge
+ * NEVER touches /var/jb/tmp, SiriActivation, SpringBoard, or CarPlay.
+ * Logs strictly to NSTemporaryDirectory()/carplay-vn-voice-ytm.log (256KB).
+ * ======================================================================== */
+
+#define CPVN_YTM_MAX_LOG_BYTES (256u * 1024u)
+#define CPVN_YTM_MAX_INTROSPECT_METHODS 80u
+
+typedef Boolean (*cpvn_ytm_mr_send_cmd_fn)(uint32_t command, CFDictionaryRef options);
+typedef BOOL (*cpvn_ytm_app_openurl_imp_t)(id, SEL, id, id, id);
+typedef void (*cpvn_ytm_scene_openurl_imp_t)(id, SEL, id, id);
+typedef void (*cpvn_ytm_set_root_tpl_imp_t)(id, SEL, id);
+typedef void (*cpvn_ytm_play_media_id_imp_t)(id, SEL, id, id);
+
+static pthread_mutex_t gYTMLogMutex = PTHREAD_MUTEX_INITIALIZER;
+static char gYTMLogPath[512] = { 0 };
+static char gYTMLogOldPath[512] = { 0 };
+static int gYTMOpenURLNotifyToken = NOTIFY_TOKEN_INVALID;
+static int gYTMVidHiToken = NOTIFY_TOKEN_INVALID;
+static int gYTMVidLoToken = NOTIFY_TOKEN_INVALID;
+static int gYTMOpenURLAckToken = NOTIFY_TOKEN_INVALID;
+static uint16_t gYTMLastHandledSeq = 0;
+static uint8_t gYTMLastAckStatus = 0;
+static uint8_t gYTMLastAckMethod = 0;
+static uint32_t gYTMLastAckDetail = 0;
+__weak static id gYTMCarPlayContentController = nil;
+
+static cpvn_ytm_app_openurl_imp_t gOrig_YTMApp_openURL = NULL;
+static cpvn_ytm_scene_openurl_imp_t gOrig_YTMScene_openURLContexts = NULL;
+static cpvn_ytm_set_root_tpl_imp_t gOrig_YTMCP_setRootTemplate = NULL;
+
+static void cpvn_ytm_resolve_log_path(void) {
+    NSString *tmpDir = NSTemporaryDirectory();
+    if (!tmpDir || tmpDir.length == 0) {
+        return;
+    }
+    NSString *logFile = [tmpDir stringByAppendingPathComponent:@"carplay-vn-voice-ytm.log"];
+    NSString *oldFile = [tmpDir stringByAppendingPathComponent:@"carplay-vn-voice-ytm.log.1"];
+    const char *cLog = logFile.fileSystemRepresentation;
+    const char *cOld = oldFile.fileSystemRepresentation;
+    pthread_mutex_lock(&gYTMLogMutex);
+    if (cLog && cLog[0] != '\0') {
+        strlcpy(gYTMLogPath, cLog, sizeof(gYTMLogPath));
+    }
+    if (cOld && cOld[0] != '\0') {
+        strlcpy(gYTMLogOldPath, cOld, sizeof(gYTMLogOldPath));
+    }
+    pthread_mutex_unlock(&gYTMLogMutex);
+}
+
+static void cpvn_ytm_log(NSString *message) {
+    if (!message) {
+        return;
+    }
+    time_t now = time(NULL);
+    struct tm tmBuf;
+    char ts[32];
+    gmtime_r(&now, &tmBuf);
+    strftime(ts, sizeof(ts), "%Y-%m-%dT%H:%M:%SZ", &tmBuf);
+
+    NSString *line = [NSString stringWithFormat:@"%s [ytm] %@\n", ts, message];
+    NSData *data = [line dataUsingEncoding:NSUTF8StringEncoding];
+    if (!data || data.length == 0) {
+        return;
+    }
+
+    pthread_mutex_lock(&gYTMLogMutex);
+    if (gYTMLogPath[0] != '\0') {
+        struct stat st;
+        if (stat(gYTMLogPath, &st) == 0 &&
+            (uint64_t)st.st_size + (uint64_t)data.length > CPVN_YTM_MAX_LOG_BYTES) {
+            if (gYTMLogOldPath[0] != '\0') {
+                (void)rename(gYTMLogPath, gYTMLogOldPath);
+            }
+        }
+        int fd = open(gYTMLogPath, O_WRONLY | O_CREAT | O_APPEND, 0644);
+        if (fd >= 0) {
+            (void)write(fd, data.bytes, data.length);
+            close(fd);
+        }
+    }
+    pthread_mutex_unlock(&gYTMLogMutex);
+}
+
+static BOOL cpvn_ytm_selector_interesting(const char *name) {
+    if (!name) {
+        return NO;
+    }
+    static const char *const kKeywords[] = {
+        "openURL", "URL", "url", "play", "Play",
+        "carPlay", "CarPlay", "rootTemplate", "RootTemplate",
+        "deepLink", "DeepLink", "media", "Media", "scene"
+    };
+    size_t i;
+    for (i = 0; i < sizeof(kKeywords) / sizeof(kKeywords[0]); i++) {
+        if (strstr(name, kKeywords[i]) != NULL) {
+            return YES;
+        }
+    }
+    return NO;
+}
+
+static void cpvn_ytm_introspect_classes(void) {
+    static NSString *const kClasses[] = {
+        @"YTMAppDelegate",
+        @"YTMSceneDelegate",
+        @"YTMCarPlaySceneDelegate",
+        @"YTMCarPlayContentController",
+        @"YTMDeepLinkController"
+    };
+    NSUInteger totalMatched = 0;
+    size_t ci;
+    for (ci = 0; ci < sizeof(kClasses) / sizeof(kClasses[0]); ci++) {
+        NSString *clsName = kClasses[ci];
+        Class cls = NSClassFromString(clsName);
+        if (!cls) {
+            cpvn_ytm_log([NSString stringWithFormat:@"INTROSPECT class=%@ present=0", clsName]);
+            continue;
+        }
+        unsigned int count = 0;
+        Method *methods = class_copyMethodList(cls, &count);
+        NSUInteger clsMatched = 0;
+        cpvn_ytm_log([NSString stringWithFormat:@"INTROSPECT class=%@ present=1 method_count=%u", clsName, count]);
+        if (methods) {
+            unsigned int mi;
+            for (mi = 0; mi < count && totalMatched < CPVN_YTM_MAX_INTROSPECT_METHODS; mi++) {
+                SEL sel = method_getName(methods[mi]);
+                const char *selName = sel ? sel_getName(sel) : NULL;
+                if (!cpvn_ytm_selector_interesting(selName)) {
+                    continue;
+                }
+                const char *enc = method_getTypeEncoding(methods[mi]) ?: "?";
+                cpvn_ytm_log([NSString stringWithFormat:@"INTROSPECT_M %@ -%s [%s]", clsName, selName, enc]);
+                clsMatched++;
+                totalMatched++;
+            }
+            free(methods);
+        }
+        cpvn_ytm_log([NSString stringWithFormat:@"INTROSPECT_DONE class=%@ matched=%lu total=%lu",
+                      clsName, (unsigned long)clsMatched, (unsigned long)totalMatched]);
+    }
+}
+
+static void cpvn_ytm_post_ack(uint16_t seq, uint8_t status, uint8_t methodCode, uint32_t detailFlags) {
+    if (gYTMOpenURLAckToken == NOTIFY_TOKEN_INVALID) {
+        return;
+    }
+    uint64_t packed = cpvn_pack_ytm_ack(seq, status, methodCode, detailFlags);
+    uint32_t rcState = notify_set_state(gYTMOpenURLAckToken, packed);
+    uint32_t rcPost = notify_post(CPVN_NOTIFY_YTM_OPENURL_ACK);
+    if (rcState != NOTIFY_STATUS_OK || rcPost != NOTIFY_STATUS_OK) {
+        cpvn_ytm_log([NSString stringWithFormat:@"YTM_ACK_ERR seq=%u state_rc=%u post_rc=%u", seq, rcState, rcPost]);
+    }
+}
+
+static NSString *cpvn_ytm_app_state_name(UIApplicationState st) {
+    switch (st) {
+        case UIApplicationStateActive: return @"active";
+        case UIApplicationStateInactive: return @"inactive";
+        case UIApplicationStateBackground: return @"background";
+        default: return @"unknown";
+    }
+}
+
+static void cpvn_ytm_snapshot_now_playing(BOOL *outPresent,
+                                          NSString * __autoreleasing *outTitle,
+                                          NSString * __autoreleasing *outArtist,
+                                          double *outRate) {
+    BOOL present = NO;
+    NSString *title = @"";
+    NSString *artist = @"";
+    double rate = 0.0;
+
+    static void *mpHandle = NULL;
+    static dispatch_once_t mpOnce;
+    static NSString *keyTitle = nil;
+    static NSString *keyArtist = nil;
+    static NSString *keyRate = nil;
+    dispatch_once(&mpOnce, ^{
+        mpHandle = dlopen("/System/Library/Frameworks/MediaPlayer.framework/MediaPlayer", RTLD_LAZY);
+        if (mpHandle) {
+            CFStringRef *symTitle = (CFStringRef *)dlsym(mpHandle, "MPMediaItemPropertyTitle");
+            CFStringRef *symArtist = (CFStringRef *)dlsym(mpHandle, "MPMediaItemPropertyArtist");
+            CFStringRef *symRate = (CFStringRef *)dlsym(mpHandle, "MPNowPlayingInfoPropertyPlaybackRate");
+            if (symTitle && *symTitle) keyTitle = (__bridge NSString *)(*symTitle);
+            if (symArtist && *symArtist) keyArtist = (__bridge NSString *)(*symArtist);
+            if (symRate && *symRate) keyRate = (__bridge NSString *)(*symRate);
+        }
+        if (!keyTitle) keyTitle = @"title";
+        if (!keyArtist) keyArtist = @"artist";
+        if (!keyRate) keyRate = @"playbackRate";
+    });
+
+    @try {
+        Class centerCls = NSClassFromString(@"MPNowPlayingInfoCenter");
+        SEL defaultSel = NSSelectorFromString(@"defaultCenter");
+        SEL infoSel = NSSelectorFromString(@"nowPlayingInfo");
+        if (centerCls && [centerCls respondsToSelector:defaultSel]) {
+            id center = ((id (*)(id, SEL))objc_msgSend)(centerCls, defaultSel);
+            if (center && [center respondsToSelector:infoSel]) {
+                id rawInfo = ((id (*)(id, SEL))objc_msgSend)(center, infoSel);
+                if ([rawInfo isKindOfClass:[NSDictionary class]]) {
+                    NSDictionary *info = (NSDictionary *)rawInfo;
+                    present = YES;
+                    id rawTitle = info[keyTitle] ?: info[@"title"];
+                    id rawArtist = info[keyArtist] ?: info[@"artist"];
+                    id rawRate = info[keyRate] ?: info[@"playbackRate"];
+                    if ([rawTitle isKindOfClass:[NSString class]]) title = (NSString *)rawTitle;
+                    if ([rawArtist isKindOfClass:[NSString class]]) artist = (NSString *)rawArtist;
+                    if ([rawRate respondsToSelector:@selector(doubleValue)]) rate = [rawRate doubleValue];
+                }
+            }
+        }
+    } @catch (NSException *ex) {
+        cpvn_ytm_log([NSString stringWithFormat:@"YTM_NP_EX name=%@", ex.name ?: @"?"]);
+    }
+
+    if (outPresent) *outPresent = present;
+    if (outTitle) *outTitle = title;
+    if (outArtist) *outArtist = artist;
+    if (outRate) *outRate = rate;
+}
+
+static BOOL cpvn_ytm_send_mr_play(void) {
+    static cpvn_ytm_mr_send_cmd_fn fn = NULL;
+    static dispatch_once_t mrOnce;
+    dispatch_once(&mrOnce, ^{
+        void *mrHandle = dlopen("/System/Library/PrivateFrameworks/MediaRemote.framework/MediaRemote", RTLD_LAZY);
+        if (mrHandle) {
+            fn = (cpvn_ytm_mr_send_cmd_fn)dlsym(mrHandle, "MRMediaRemoteSendCommand");
+        }
+    });
+    if (!fn) {
+        return NO;
+    }
+    Boolean ok = fn(0u, NULL);
+    return ok ? YES : NO;
+}
+
+static BOOL cpvn_ytm_invoke_delegate_openurl(UIApplication *app,
+                                             id delegate,
+                                             NSURL *url,
+                                             BOOL *outThrew) {
+    if (outThrew) *outThrew = NO;
+    if (!app || !delegate || !url) {
+        return NO;
+    }
+    SEL sel = @selector(application:openURL:options:);
+    if (![delegate respondsToSelector:sel]) {
+        return NO;
+    }
+    @try {
+        return ((BOOL (*)(id, SEL, id, id, id))objc_msgSend)(delegate, sel, app, url, @{});
+    } @catch (NSException *ex) {
+        if (outThrew) *outThrew = YES;
+        cpvn_ytm_log([NSString stringWithFormat:@"YTM_OPENURL_EX url_scheme=%@ ex=%@ reason=%@",
+                      url.scheme ?: @"?", ex.name ?: @"?", ex.reason ?: @""]);
+        return NO;
+    }
+}
+
+static BOOL cpvn_ytm_try_play_media_item_id(NSString *videoId, uint16_t seq, NSString *trigger) {
+    id ctrl = gYTMCarPlayContentController;
+    SEL playSel = NSSelectorFromString(@"playMediaItemID:withCompletion:");
+    if (!ctrl || ![ctrl respondsToSelector:playSel]) {
+        return NO;
+    }
+    Method m = class_getInstanceMethod([ctrl class], playSel);
+    if (!m || method_getNumberOfArguments(m) != 4u) {
+        cpvn_ytm_log([NSString stringWithFormat:@"YTM_PLAY_MEDIA_ID seq=%u trigger=%@ skipped=bad_arity",
+                      seq, trigger ?: @"?"]);
+        return NO;
+    }
+    @try {
+        void (^completion)(uintptr_t, uintptr_t) = ^(uintptr_t arg0, uintptr_t arg1) {
+            cpvn_ytm_log([NSString stringWithFormat:@"YTM_PLAY_MEDIA_ID_DONE seq=%u vid=%@ a0=0x%lx a1=0x%lx",
+                          seq, videoId ?: @"?", (unsigned long)arg0, (unsigned long)arg1]);
+        };
+        ((cpvn_ytm_play_media_id_imp_t)objc_msgSend)(ctrl, playSel, videoId, completion);
+        cpvn_ytm_log([NSString stringWithFormat:@"YTM_PLAY_MEDIA_ID seq=%u vid=%@ trigger=%@ invoked=1",
+                      seq, videoId ?: @"?", trigger ?: @"?"]);
+        return YES;
+    } @catch (NSException *ex) {
+        cpvn_ytm_log([NSString stringWithFormat:@"YTM_PLAY_MEDIA_ID_EX seq=%u vid=%@ ex=%@ reason=%@",
+                      seq, videoId ?: @"?", ex.name ?: @"?", ex.reason ?: @""]);
+        return NO;
+    }
+}
+
+static BOOL hk_YTMApp_openURL(id self, SEL _cmd, id app, id url, id options) {
+    NSURL *nsUrl = [url isKindOfClass:[NSURL class]] ? (NSURL *)url : nil;
+    NSArray *optKeys = [options isKindOfClass:[NSDictionary class]] ? [(NSDictionary *)options allKeys] : @[];
+    BOOL res = NO;
+    if (gOrig_YTMApp_openURL) {
+        res = gOrig_YTMApp_openURL(self, _cmd, app, url, options);
+    }
+    cpvn_ytm_log([NSString stringWithFormat:@"OBS_APP_OPENURL url=%@ opts=%@ ret=%d",
+                  nsUrl.absoluteString ?: @"nil",
+                  [optKeys componentsJoinedByString:@","] ?: @"",
+                  res ? 1 : 0]);
+    return res;
+}
+
+static void hk_YTMScene_openURLContexts(id self, SEL _cmd, id scene, id contexts) {
+    NSMutableArray<NSString *> *urls = [NSMutableArray array];
+    if ([contexts respondsToSelector:@selector(countByEnumeratingWithState:objects:count:)]) {
+        for (id ctx in contexts) {
+            SEL urlSel = NSSelectorFromString(@"URL");
+            if ([ctx respondsToSelector:urlSel]) {
+                id u = ((id (*)(id, SEL))objc_msgSend)(ctx, urlSel);
+                if ([u isKindOfClass:[NSURL class]]) {
+                    NSString *abs = [(NSURL *)u absoluteString];
+                    if (abs) [urls addObject:abs];
+                }
+            }
+        }
+    }
+    cpvn_ytm_log([NSString stringWithFormat:@"OBS_SCENE_OPENURL count=%lu urls=%@",
+                  (unsigned long)urls.count,
+                  [urls componentsJoinedByString:@"|"] ?: @""]);
+    if (gOrig_YTMScene_openURLContexts) {
+        gOrig_YTMScene_openURLContexts(self, _cmd, scene, contexts);
+    }
+}
+
+static void hk_YTMCP_setRootTemplate(id self, SEL _cmd, id tpl) {
+    gYTMCarPlayContentController = self;
+    cpvn_ytm_log([NSString stringWithFormat:@"OBS_CP_SET_ROOT ctrl=%@ tpl=%@",
+                  NSStringFromClass([self class]) ?: @"?",
+                  tpl ? (NSStringFromClass([tpl class]) ?: @"?") : @"nil"]);
+    if (gOrig_YTMCP_setRootTemplate) {
+        gOrig_YTMCP_setRootTemplate(self, _cmd, tpl);
+    }
+}
+
+static void cpvn_ytm_handle_openurl_notify(void) {
+    if (gYTMVidHiToken == NOTIFY_TOKEN_INVALID || gYTMVidLoToken == NOTIFY_TOKEN_INVALID) {
+        return;
+    }
+    uint64_t hi = 0;
+    uint64_t lo = 0;
+    uint32_t rcHi = notify_get_state(gYTMVidHiToken, &hi);
+    uint32_t rcLo = notify_get_state(gYTMVidLoToken, &lo);
+    if (rcHi != NOTIFY_STATUS_OK || rcLo != NOTIFY_STATUS_OK) {
+        cpvn_ytm_log([NSString stringWithFormat:@"YTM_OPENURL_STATE_ERR hi_rc=%u lo_rc=%u", rcHi, rcLo]);
+        return;
+    }
+
+    char vidBuf[CPVN_YTM_VIDEO_ID_LEN + 1u];
+    uint16_t seq = 0;
+    uint8_t flags = 0;
+    if (cpvn_unpack_ytm_ipc(hi, lo, vidBuf, sizeof(vidBuf), &seq, &flags) != 0) {
+        cpvn_ytm_log([NSString stringWithFormat:@"YTM_OPENURL_REJECT hi=0x%016llx lo=0x%016llx",
+                      (unsigned long long)hi, (unsigned long long)lo]);
+        return;
+    }
+
+    if (seq == gYTMLastHandledSeq) {
+        cpvn_ytm_log([NSString stringWithFormat:@"YTM_OPENURL_DUP seq=%u vid=%s", seq, vidBuf]);
+        cpvn_ytm_post_ack(seq,
+                          gYTMLastAckStatus != 0 ? gYTMLastAckStatus : CPVN_YTM_STATUS_OK,
+                          gYTMLastAckMethod,
+                          gYTMLastAckDetail | CPVN_YTM_DETAIL_DUPLICATE_SEQ);
+        return;
+    }
+
+    NSString *videoId = [NSString stringWithUTF8String:vidBuf];
+    BOOL radio = (flags & CPVN_YTM_FLAG_RADIO) != 0;
+    BOOL preferYTM = (flags & CPVN_YTM_FLAG_PREFER_YTM_SCHEME) != 0;
+    BOOL forcePlay = (flags & CPVN_YTM_FLAG_FORCE_PLAY_IF_PAUSED) != 0;
+    BOOL allowFallback = (flags & CPVN_YTM_FLAG_ALLOW_FALLBACK_URLS) != 0;
+
+    BOOL beforePresent = NO;
+    NSString *beforeTitle = @"";
+    NSString *beforeArtist = @"";
+    double beforeRate = 0.0;
+    cpvn_ytm_snapshot_now_playing(&beforePresent, &beforeTitle, &beforeArtist, &beforeRate);
+
+    UIApplication *app = [UIApplication sharedApplication];
+    UIApplicationState appState = app ? app.applicationState : UIApplicationStateBackground;
+    id delegate = app ? app.delegate : nil;
+
+    uint32_t detailFlags = 0;
+    if (appState == UIApplicationStateActive) {
+        detailFlags |= CPVN_YTM_DETAIL_APP_ACTIVE;
+    } else if (appState == UIApplicationStateInactive) {
+        detailFlags |= CPVN_YTM_DETAIL_APP_INACTIVE;
+    } else {
+        detailFlags |= CPVN_YTM_DETAIL_APP_BACKGROUND;
+    }
+    if (beforePresent) {
+        detailFlags |= CPVN_YTM_DETAIL_NOWPLAYING_PRESENT;
+    }
+    if (gYTMCarPlayContentController != nil) {
+        detailFlags |= CPVN_YTM_DETAIL_CARPLAY_CTRL_PRESENT;
+    }
+
+    NSString *plainYTMUrlStr = [NSString stringWithFormat:@"youtubemusic://music.youtube.com/watch?v=%s", vidBuf];
+    NSString *httpsUrlStr = [NSString stringWithFormat:@"https://music.youtube.com/watch?v=%s", vidBuf];
+    NSString *primaryUrlStr = nil;
+    uint8_t primaryMethod = CPVN_YTM_METHOD_PLAIN_YTM;
+    BOOL primaryWasApplink = NO;
+
+    if (radio) {
+        if (preferYTM) {
+            primaryUrlStr = [NSString stringWithFormat:@"youtubemusic://music.youtube.com/watch?v=%s&list=RDAMVM%s&feature=applinks", vidBuf, vidBuf];
+            primaryMethod = CPVN_YTM_METHOD_APPLINK_YTM;
+        } else {
+            primaryUrlStr = [NSString stringWithFormat:@"vnd.youtube.music://music.youtube.com/watch?v=%s&list=RDAMVM%s&feature=applinks", vidBuf, vidBuf];
+            primaryMethod = CPVN_YTM_METHOD_APPLINK_VND;
+        }
+        primaryWasApplink = YES;
+    } else {
+        primaryUrlStr = plainYTMUrlStr;
+        primaryMethod = CPVN_YTM_METHOD_PLAIN_YTM;
+    }
+
+    uint8_t status = CPVN_YTM_STATUS_NO;
+    uint8_t methodCode = CPVN_YTM_METHOD_NONE;
+    BOOL threw = NO;
+    BOOL ok = NO;
+
+    if (!delegate || ![delegate respondsToSelector:@selector(application:openURL:options:)]) {
+        status = CPVN_YTM_STATUS_ERR;
+        detailFlags |= CPVN_YTM_DETAIL_NO_DELEGATE;
+    } else {
+        NSURL *primaryURL = [NSURL URLWithString:primaryUrlStr];
+        ok = cpvn_ytm_invoke_delegate_openurl(app, delegate, primaryURL, &threw);
+        if (ok) {
+            status = CPVN_YTM_STATUS_OK;
+            methodCode = primaryMethod;
+            detailFlags |= CPVN_YTM_DETAIL_DELEGATE_OK;
+        } else {
+            if (threw) {
+                detailFlags |= CPVN_YTM_DETAIL_EXCEPTION;
+            }
+            if (allowFallback && ![primaryUrlStr isEqualToString:plainYTMUrlStr]) {
+                BOOL fbThrew = NO;
+                NSURL *plainURL = [NSURL URLWithString:plainYTMUrlStr];
+                ok = cpvn_ytm_invoke_delegate_openurl(app, delegate, plainURL, &fbThrew);
+                if (fbThrew) {
+                    detailFlags |= CPVN_YTM_DETAIL_EXCEPTION;
+                }
+                if (ok) {
+                    status = CPVN_YTM_STATUS_OK;
+                    methodCode = CPVN_YTM_METHOD_PLAIN_YTM;
+                    detailFlags |= (CPVN_YTM_DETAIL_DELEGATE_OK | CPVN_YTM_DETAIL_FALLBACK_USED);
+                }
+            }
+            if (!ok && allowFallback) {
+                BOOL fbThrew = NO;
+                NSURL *httpsURL = [NSURL URLWithString:httpsUrlStr];
+                ok = cpvn_ytm_invoke_delegate_openurl(app, delegate, httpsURL, &fbThrew);
+                if (fbThrew) {
+                    detailFlags |= CPVN_YTM_DETAIL_EXCEPTION;
+                }
+                if (ok) {
+                    status = CPVN_YTM_STATUS_OK;
+                    methodCode = CPVN_YTM_METHOD_HTTPS;
+                    detailFlags |= (CPVN_YTM_DETAIL_DELEGATE_OK | CPVN_YTM_DETAIL_FALLBACK_USED);
+                }
+            }
+            if (!ok) {
+                status = (detailFlags & CPVN_YTM_DETAIL_EXCEPTION) ? CPVN_YTM_STATUS_ERR : CPVN_YTM_STATUS_NO;
+            }
+        }
+    }
+
+    gYTMLastHandledSeq = seq;
+    gYTMLastAckStatus = status;
+    gYTMLastAckMethod = methodCode;
+    gYTMLastAckDetail = detailFlags;
+    cpvn_ytm_post_ack(seq, status, methodCode, detailFlags);
+
+    cpvn_ytm_log([NSString stringWithFormat:@"YTM_OPENURL seq=%u vid=%@ flags=0x%02x state=%@ before_title=\"%@\" before_artist=\"%@\" before_rate=%.2f ok=%d status=%u method=%u detail=0x%08x",
+                  seq, videoId, flags, cpvn_ytm_app_state_name(appState),
+                  beforeTitle, beforeArtist, beforeRate,
+                  ok ? 1 : 0, status, methodCode, detailFlags]);
+
+    NSString *savedBeforeTitle = [beforeTitle copy];
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.8 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(),
+                   ^{
+                       @autoreleasepool {
+                           BOOL afterPresent = NO;
+                           NSString *afterTitle = @"";
+                           NSString *afterArtist = @"";
+                           double afterRate = 0.0;
+                           cpvn_ytm_snapshot_now_playing(&afterPresent, &afterTitle, &afterArtist, &afterRate);
+
+                           BOOL titleChanged = (afterTitle.length > 0 &&
+                                                (savedBeforeTitle.length == 0 || ![afterTitle isEqualToString:savedBeforeTitle]));
+                           cpvn_ytm_log([NSString stringWithFormat:@"YTM_VERIFY seq=%u vid=%@ before_title=\"%@\" after_title=\"%@\" before_rate=%.2f after_rate=%.2f changed=%d np=%d",
+                                         seq, videoId, savedBeforeTitle, afterTitle, beforeRate, afterRate,
+                                         titleChanged ? 1 : 0, afterPresent ? 1 : 0]);
+
+                           if (titleChanged) {
+                               if (afterRate < 0.1 && forcePlay) {
+                                   BOOL mrOk = cpvn_ytm_send_mr_play();
+                                   cpvn_ytm_log([NSString stringWithFormat:@"YTM_FORCE_PLAY seq=%u vid=%@ ok=%d", seq, videoId, mrOk ? 1 : 0]);
+                               }
+                               return;
+                           }
+
+                           id ctrl = gYTMCarPlayContentController;
+                           SEL playSel = NSSelectorFromString(@"playMediaItemID:withCompletion:");
+                           BOOL playAvail = (ctrl != nil && [ctrl respondsToSelector:playSel]);
+                           cpvn_ytm_log([NSString stringWithFormat:@"YTM_VERIFY_UNCHANGED seq=%u vid=%@ primary_applink=%d play_media_avail=%d",
+                                         seq, videoId, primaryWasApplink ? 1 : 0, playAvail ? 1 : 0]);
+
+                           if (primaryWasApplink) {
+                               UIApplication *curApp = [UIApplication sharedApplication];
+                               id curDelegate = curApp ? curApp.delegate : nil;
+                               BOOL retryThrew = NO;
+                               NSURL *retryURL = [NSURL URLWithString:plainYTMUrlStr];
+                               BOOL retryOk = cpvn_ytm_invoke_delegate_openurl(curApp, curDelegate, retryURL, &retryThrew);
+                               cpvn_ytm_log([NSString stringWithFormat:@"YTM_RETRY_PLAIN seq=%u vid=%@ ok=%d threw=%d",
+                                             seq, videoId, retryOk ? 1 : 0, retryThrew ? 1 : 0]);
+                               if (!retryOk) {
+                                   if (playAvail) {
+                                       cpvn_ytm_try_play_media_item_id(videoId, seq, @"retry_plain_no");
+                                   }
+                                   return;
+                               }
+                               dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)),
+                                              dispatch_get_main_queue(),
+                                              ^{
+                                                  @autoreleasepool {
+                                                      BOOL p2 = NO;
+                                                      NSString *t2 = @"";
+                                                      NSString *a2 = @"";
+                                                      double r2 = 0.0;
+                                                      cpvn_ytm_snapshot_now_playing(&p2, &t2, &a2, &r2);
+                                                      BOOL ch2 = (t2.length > 0 &&
+                                                                  (savedBeforeTitle.length == 0 || ![t2 isEqualToString:savedBeforeTitle]));
+                                                      cpvn_ytm_log([NSString stringWithFormat:@"YTM_VERIFY2 seq=%u vid=%@ title=\"%@\" rate=%.2f changed=%d",
+                                                                    seq, videoId, t2, r2, ch2 ? 1 : 0]);
+                                                      if (ch2) {
+                                                          if (r2 < 0.1 && forcePlay) {
+                                                              BOOL mrOk2 = cpvn_ytm_send_mr_play();
+                                                              cpvn_ytm_log([NSString stringWithFormat:@"YTM_FORCE_PLAY2 seq=%u vid=%@ ok=%d", seq, videoId, mrOk2 ? 1 : 0]);
+                                                          }
+                                                      } else {
+                                                          cpvn_ytm_try_play_media_item_id(videoId, seq, @"verify2_unchanged");
+                                                      }
+                                                  }
+                                              });
+                           } else if (playAvail) {
+                               cpvn_ytm_try_play_media_item_id(videoId, seq, @"verify_unchanged");
+                           }
+                       }
+                   });
+}
+
+static void cpvn_install_ytm_bridge(void) {
+    cpvn_ytm_log([NSString stringWithFormat:@"INIT v%s ytm_inprocess_bridge=1", CPVN_VERSION]);
+    cpvn_ytm_introspect_classes();
+
+    Class appDelegateCls = NSClassFromString(@"YTMAppDelegate");
+    if (appDelegateCls) {
+        SEL sel = @selector(application:openURL:options:);
+        Method m = class_getInstanceMethod(appDelegateCls, sel);
+        if (m && method_getNumberOfArguments(m) == 5u) {
+            MSHookMessageEx(appDelegateCls, sel, (IMP)hk_YTMApp_openURL, (IMP *)&gOrig_YTMApp_openURL);
+            cpvn_ytm_log(@"HOOK ok YTMAppDelegate -application:openURL:options:");
+        } else {
+            cpvn_ytm_log(@"HOOK skip YTMAppDelegate -application:openURL:options:");
+        }
+    }
+
+    Class sceneDelegateCls = NSClassFromString(@"YTMSceneDelegate");
+    if (sceneDelegateCls) {
+        SEL sel = @selector(scene:openURLContexts:);
+        Method m = class_getInstanceMethod(sceneDelegateCls, sel);
+        if (m && method_getNumberOfArguments(m) == 4u) {
+            MSHookMessageEx(sceneDelegateCls, sel, (IMP)hk_YTMScene_openURLContexts, (IMP *)&gOrig_YTMScene_openURLContexts);
+            cpvn_ytm_log(@"HOOK ok YTMSceneDelegate -scene:openURLContexts:");
+        } else {
+            cpvn_ytm_log(@"HOOK skip YTMSceneDelegate -scene:openURLContexts:");
+        }
+    }
+
+    Class cpCtrlCls = NSClassFromString(@"YTMCarPlayContentController");
+    if (cpCtrlCls) {
+        SEL rootSel = NSSelectorFromString(@"setRootTemplateForCarPlay:");
+        Method m = class_getInstanceMethod(cpCtrlCls, rootSel);
+        if (m && method_getNumberOfArguments(m) == 3u) {
+            MSHookMessageEx(cpCtrlCls, rootSel, (IMP)hk_YTMCP_setRootTemplate, (IMP *)&gOrig_YTMCP_setRootTemplate);
+            cpvn_ytm_log(@"HOOK ok YTMCarPlayContentController -setRootTemplateForCarPlay:");
+        } else {
+            cpvn_ytm_log(@"HOOK skip YTMCarPlayContentController -setRootTemplateForCarPlay:");
+        }
+        SEL playSel = NSSelectorFromString(@"playMediaItemID:withCompletion:");
+        Method pm = class_getInstanceMethod(cpCtrlCls, playSel);
+        cpvn_ytm_log([NSString stringWithFormat:@"CHECK YTMCarPlayContentController -playMediaItemID:withCompletion: present=%d arity=%u",
+                      pm != NULL ? 1 : 0, pm ? method_getNumberOfArguments(pm) : 0u]);
+    }
+
+    int hiTok = NOTIFY_TOKEN_INVALID;
+    int loTok = NOTIFY_TOKEN_INVALID;
+    int ackTok = NOTIFY_TOKEN_INVALID;
+    if (notify_register_check(CPVN_NOTIFY_YTM_VID_HI, &hiTok) == NOTIFY_STATUS_OK) {
+        gYTMVidHiToken = hiTok;
+    }
+    if (notify_register_check(CPVN_NOTIFY_YTM_VID_LO, &loTok) == NOTIFY_STATUS_OK) {
+        gYTMVidLoToken = loTok;
+    }
+    if (notify_register_check(CPVN_NOTIFY_YTM_OPENURL_ACK, &ackTok) == NOTIFY_STATUS_OK) {
+        gYTMOpenURLAckToken = ackTok;
+    }
+
+    uint32_t rc = notify_register_dispatch(CPVN_NOTIFY_YTM_OPENURL,
+                                           &gYTMOpenURLNotifyToken,
+                                           dispatch_get_main_queue(),
+                                           ^(int token) {
+                                               (void)token;
+                                               @autoreleasepool {
+                                                   cpvn_ytm_handle_openurl_notify();
+                                               }
+                                           });
+    cpvn_ytm_log([NSString stringWithFormat:@"YTM_BRIDGE registered=%d rc=%u hi_ok=%d lo_ok=%d ack_ok=%d",
+                  rc == NOTIFY_STATUS_OK ? 1 : 0, rc,
+                  gYTMVidHiToken != NOTIFY_TOKEN_INVALID ? 1 : 0,
+                  gYTMVidLoToken != NOTIFY_TOKEN_INVALID ? 1 : 0,
+                  gYTMOpenURLAckToken != NOTIFY_TOKEN_INVALID ? 1 : 0]);
+}
+
 __attribute__((constructor))
 static void cpvn_probe_ctor(void) {
     @autoreleasepool {
-        cpvn_resolve_log_path();
         NSString *bundleID = [[NSBundle mainBundle] bundleIdentifier] ?: @"";
         gProcessName = [[NSProcessInfo processInfo] processName] ?: bundleID;
         gIsSpringBoard = [bundleID isEqualToString:@"com.apple.springboard"];
         gIsCarPlayApp = [bundleID isEqualToString:@"com.apple.CarPlayApp"];
+        gIsYouTubeMusic = [bundleID isEqualToString:@"com.google.ios.youtubemusic"];
+
+        if (gIsYouTubeMusic) {
+            cpvn_ytm_resolve_log_path();
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.8 * NSEC_PER_SEC)),
+                           dispatch_get_main_queue(),
+                           ^{
+                               @autoreleasepool {
+                                   static dispatch_once_t ytmOnceToken;
+                                   dispatch_once(&ytmOnceToken, ^{
+                                       cpvn_install_ytm_bridge();
+                                   });
+                               }
+                           });
+            return;
+        }
+
         if (!gIsSpringBoard && !gIsCarPlayApp) {
             return;
         }
+        cpvn_resolve_log_path();
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)),
                        dispatch_get_global_queue(QOS_CLASS_UTILITY, 0),
                        ^{

@@ -29,6 +29,10 @@ FOUNDATION_EXPORT const char *const CPVNNotifyCarPlayGoHome;
 FOUNDATION_EXPORT const char *const CPVNNotifyCarPlayGoHomeAck;
 FOUNDATION_EXPORT const char *const CPVNNotifyCarPlayDump;
 FOUNDATION_EXPORT const char *const CPVNNotifyCarPlayDumpAck;
+FOUNDATION_EXPORT const char *const CPVNNotifyYTMOpenURL;
+FOUNDATION_EXPORT const char *const CPVNNotifyYTMVidHi;
+FOUNDATION_EXPORT const char *const CPVNNotifyYTMVidLo;
+FOUNDATION_EXPORT const char *const CPVNNotifyYTMOpenURLAck;
 
 typedef struct {
     BOOL enabled;
@@ -65,6 +69,7 @@ FOUNDATION_EXPORT NSDictionary<NSString *, id> *CPVNConfigToDict(const CPVNConfi
 - (NSDictionary<NSString *, id> *)runSilentSpeechTest;
 - (NSDictionary<NSString *, id> *)executeUtterance:(NSString *)utterance dryRun:(BOOL)dryRun;
 - (NSDictionary<NSString *, id> *)dispatchURLString:(NSString *)urlStr;
+- (NSDictionary<NSString *, id> *)dispatchURLString:(NSString *)urlStr videoID:(nullable NSString *)videoID;
 - (NSDictionary<NSString *, id> *)sendHudTestPhase:(NSString *)phase title:(NSString *)title subtitle:(NSString *)subtitle autoHideMs:(int)autoHideMs;
 - (NSDictionary<NSString *, id> *)dumpCarPlayApps;
 

@@ -49,7 +49,7 @@ for dirpath, dirnames, filenames in os.walk(root):
             if rel == "tweak/CarPlayVNVoiceProbe.plist":
                 # OpenStep-style Theos filter plist (not XML plist)
                 text = open(full, "r", encoding="utf-8").read()
-                assert "com.apple.springboard" in text and "com.apple.CarPlayApp" in text, f"Unexpected filter plist: {text}"
+                assert "com.apple.springboard" in text and "com.apple.CarPlayApp" in text and "com.google.ios.youtubemusic" in text, f"Unexpected filter plist: {text}"
                 print(f"  OK: {rel} (OpenStep filter plist)")
                 count += 1
                 continue

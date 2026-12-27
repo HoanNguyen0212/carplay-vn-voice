@@ -1,4 +1,5 @@
 #include "../core/vn_voice_core.h"
+#include "../core/cpvn_ytm_ipc.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -1009,6 +1010,127 @@ static void test_v040_negative_phone_calls(void) {
     check_parse("gửi tin nhắn", CPVN_INTENT_UNKNOWN, "", "neg send message");
 }
 
+static void test_v041_ytm_ipc(void) {
+    uint64_t hi = 0;
+    uint64_t lo = 0;
+    char vid[CPVN_YTM_VIDEO_ID_LEN + 1];
+    uint16_t seq = 0;
+    uint8_t flags = 0;
+    uint8_t status = 0;
+    uint8_t method = 0;
+    uint32_t detail = 0;
+
+    /* Notify key constants */
+    ASSERT_STR_EQ(CPVN_NOTIFY_YTM_OPENURL, "com.hoan.carplayvnvoice.ytm_openurl", "notify openurl key");
+    ASSERT_STR_EQ(CPVN_NOTIFY_YTM_VID_HI, "com.hoan.carplayvnvoice.ytm_vid_hi", "notify vid_hi key");
+    ASSERT_STR_EQ(CPVN_NOTIFY_YTM_VID_LO, "com.hoan.carplayvnvoice.ytm_vid_lo", "notify vid_lo key");
+    ASSERT_STR_EQ(CPVN_NOTIFY_YTM_OPENURL_ACK, "com.hoan.carplayvnvoice.ytm_openurl.ack", "notify ack key");
+    ASSERT_INT_EQ((int)CPVN_YTM_DEFAULT_FLAGS, 0x0D, "default flags 0x0D");
+
+    /* Valid roundtrips with edge seq and flags */
+    ASSERT_INT_EQ(cpvn_pack_ytm_ipc("dQw4w9WgXcQ", 1u, 0x0Du, &hi, &lo), 0, "pack seq=1");
+    ASSERT_INT_EQ((int)(hi >> 48), 1, "hi seq bits");
+    ASSERT_INT_EQ((int)(lo >> 48), 1, "lo seq bits");
+    ASSERT_INT_EQ((int)((lo >> 40) & 0xFFu), 0x0D, "lo flags bits");
+    ASSERT_INT_EQ(cpvn_unpack_ytm_ipc(hi, lo, vid, sizeof(vid), &seq, &flags), 0, "unpack seq=1");
+    ASSERT_STR_EQ(vid, "dQw4w9WgXcQ", "roundtrip vid seq=1");
+    ASSERT_INT_EQ((int)seq, 1, "roundtrip seq=1");
+    ASSERT_INT_EQ((int)flags, 0x0D, "roundtrip flags=0x0D");
+
+    ASSERT_INT_EQ(cpvn_pack_ytm_ipc("Ab_-0129Zz9", 65535u, 0xFFu, &hi, &lo), 0, "pack seq=65535 flags=0xFF");
+    ASSERT_INT_EQ(cpvn_unpack_ytm_ipc(hi, lo, vid, sizeof(vid), &seq, &flags), 0, "unpack seq=65535");
+    ASSERT_STR_EQ(vid, "Ab_-0129Zz9", "roundtrip vid mixed chars");
+    ASSERT_INT_EQ((int)seq, 65535, "roundtrip seq=65535");
+    ASSERT_INT_EQ((int)flags, 0xFF, "roundtrip flags=0xFF");
+
+    ASSERT_INT_EQ(cpvn_pack_ytm_ipc("01234567890", 256u, 0x00u, &hi, &lo), 0, "pack seq=256 flags=0");
+    ASSERT_INT_EQ(cpvn_unpack_ytm_ipc(hi, lo, vid, sizeof(vid), NULL, NULL), 0, "unpack optional NULLs");
+    ASSERT_STR_EQ(vid, "01234567890", "roundtrip digits vid");
+
+    /* Cover every allowed character class [A-Za-z0-9_-] */
+    {
+        const char *alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-";
+        size_t pos = 0;
+        size_t alpha_len = strlen(alphabet);
+        while (pos < alpha_len) {
+            char chunk[12];
+            size_t j;
+            for (j = 0; j < 11u; j++) {
+                chunk[j] = alphabet[(pos + j) % alpha_len];
+            }
+            chunk[11] = '\0';
+            uint16_t s = (uint16_t)(100u + pos);
+            uint8_t f = (uint8_t)(pos & 0x0Fu);
+            ASSERT_INT_EQ(cpvn_pack_ytm_ipc(chunk, s, f, &hi, &lo), 0, "alphabet pack");
+            ASSERT_INT_EQ(cpvn_unpack_ytm_ipc(hi, lo, vid, sizeof(vid), &seq, &flags), 0, "alphabet unpack");
+            ASSERT_STR_EQ(vid, chunk, "alphabet roundtrip");
+            ASSERT_INT_EQ((int)seq, (int)s, "alphabet seq");
+            ASSERT_INT_EQ((int)flags, (int)f, "alphabet flags");
+            pos += 11u;
+        }
+    }
+
+    /* Invalid lengths & NULL pointers */
+    ASSERT_INT_EQ(cpvn_pack_ytm_ipc(NULL, 1u, 0x0Du, &hi, &lo), -1, "pack NULL vid");
+    ASSERT_INT_EQ(cpvn_pack_ytm_ipc("dQw4w9WgXcQ", 1u, 0x0Du, NULL, &lo), -1, "pack NULL hi");
+    ASSERT_INT_EQ(cpvn_pack_ytm_ipc("dQw4w9WgXcQ", 1u, 0x0Du, &hi, NULL), -1, "pack NULL lo");
+    ASSERT_INT_EQ(cpvn_pack_ytm_ipc("", 1u, 0x0Du, &hi, &lo), -1, "pack empty vid");
+    ASSERT_INT_EQ(cpvn_pack_ytm_ipc("dQw4w9WgXc", 1u, 0x0Du, &hi, &lo), -1, "pack 10-char vid");
+    ASSERT_INT_EQ(cpvn_pack_ytm_ipc("dQw4w9WgXcQQ", 1u, 0x0Du, &hi, &lo), -1, "pack 12-char vid");
+
+    /* Invalid characters in vid */
+    ASSERT_INT_EQ(cpvn_pack_ytm_ipc("dQw4w9WgXc ", 1u, 0x0Du, &hi, &lo), -1, "pack space");
+    ASSERT_INT_EQ(cpvn_pack_ytm_ipc("dQw4w9WgXc!", 1u, 0x0Du, &hi, &lo), -1, "pack bang");
+    ASSERT_INT_EQ(cpvn_pack_ytm_ipc("dQw4w9/gXcQ", 1u, 0x0Du, &hi, &lo), -1, "pack slash");
+    ASSERT_INT_EQ(cpvn_pack_ytm_ipc("dQw4w+WgXcQ", 1u, 0x0Du, &hi, &lo), -1, "pack plus");
+    ASSERT_INT_EQ(cpvn_pack_ytm_ipc("dQw4w9WgXc=", 1u, 0x0Du, &hi, &lo), -1, "pack equals");
+    ASSERT_INT_EQ(cpvn_pack_ytm_ipc("dQw4w9WgXc?", 1u, 0x0Du, &hi, &lo), -1, "pack question");
+    ASSERT_INT_EQ(cpvn_pack_ytm_ipc(".Qw4w9WgXcQ", 1u, 0x0Du, &hi, &lo), -1, "pack dot");
+    ASSERT_INT_EQ(cpvn_pack_ytm_ipc("dQw4w9WgX\xC3\xA9", 1u, 0x0Du, &hi, &lo), -1, "pack non-ascii");
+
+    /* seq == 0 rejection */
+    ASSERT_INT_EQ(cpvn_pack_ytm_ipc("dQw4w9WgXcQ", 0u, 0x0Du, &hi, &lo), -1, "pack seq=0");
+
+    /* Torn-read protection & corrupted unpack inputs */
+    ASSERT_INT_EQ(cpvn_pack_ytm_ipc("dQw4w9WgXcQ", 42u, 0x0Du, &hi, &lo), 0, "pack baseline seq=42");
+    {
+        uint64_t hi2 = 0, lo2 = 0;
+        ASSERT_INT_EQ(cpvn_pack_ytm_ipc("AbCdEfGhIjK", 43u, 0x05u, &hi2, &lo2), 0, "pack seq=43");
+        ASSERT_INT_EQ(cpvn_unpack_ytm_ipc(hi, lo2, vid, sizeof(vid), &seq, &flags), -1, "torn read hi42/lo43");
+        ASSERT_INT_EQ(cpvn_unpack_ytm_ipc(hi2, lo, vid, sizeof(vid), &seq, &flags), -1, "torn read hi43/lo42");
+        ASSERT_INT_EQ(cpvn_unpack_ytm_ipc(hi & 0x0000FFFFFFFFFFFFULL, lo, vid, sizeof(vid), &seq, &flags), -1, "unpack hi seq=0");
+        ASSERT_INT_EQ(cpvn_unpack_ytm_ipc(hi, lo & 0x0000FFFFFFFFFFFFULL, vid, sizeof(vid), &seq, &flags), -1, "unpack lo seq=0");
+        ASSERT_INT_EQ(cpvn_unpack_ytm_ipc(hi & 0x0000FFFFFFFFFFFFULL, lo & 0x0000FFFFFFFFFFFFULL, vid, sizeof(vid), &seq, &flags), -1, "unpack both seq=0");
+        /* Inject invalid byte into hi and lo */
+        ASSERT_INT_EQ(cpvn_unpack_ytm_ipc(hi ^ 0xFFULL, lo, vid, sizeof(vid), &seq, &flags), -1, "unpack bad char in hi");
+        ASSERT_INT_EQ(cpvn_unpack_ytm_ipc(hi, lo ^ 0xFFULL, vid, sizeof(vid), &seq, &flags), -1, "unpack bad char in lo");
+        /* Tiny buffer / NULL output */
+        ASSERT_INT_EQ(cpvn_unpack_ytm_ipc(hi, lo, NULL, sizeof(vid), &seq, &flags), -1, "unpack NULL buf");
+        ASSERT_INT_EQ(cpvn_unpack_ytm_ipc(hi, lo, vid, 11u, &seq, &flags), -1, "unpack cap=11");
+        ASSERT_INT_EQ(cpvn_unpack_ytm_ipc(hi, lo, vid, 0u, &seq, &flags), -1, "unpack cap=0");
+    }
+
+    /* ACK pack/unpack roundtrips */
+    {
+        uint64_t ack = cpvn_pack_ytm_ack(12345u, CPVN_YTM_STATUS_OK, CPVN_YTM_METHOD_APPLINK_VND, 0xDEADBEEFu);
+        ASSERT_INT_EQ(cpvn_unpack_ytm_ack(ack, &seq, &status, &method, &detail), 0, "unpack valid ack");
+        ASSERT_INT_EQ((int)seq, 12345, "ack seq");
+        ASSERT_INT_EQ((int)status, (int)CPVN_YTM_STATUS_OK, "ack status");
+        ASSERT_INT_EQ((int)method, (int)CPVN_YTM_METHOD_APPLINK_VND, "ack method");
+        ASSERT_TRUE(detail == 0xDEADBEEFu, "ack detail 32-bit");
+
+        ack = cpvn_pack_ytm_ack(65535u, CPVN_YTM_STATUS_ERR, CPVN_YTM_METHOD_PLAY_MEDIA_ID, CPVN_YTM_DETAIL_EXCEPTION | CPVN_YTM_DETAIL_NO_DELEGATE);
+        ASSERT_INT_EQ(cpvn_unpack_ytm_ack(ack, &seq, &status, &method, &detail), 0, "unpack ack max seq");
+        ASSERT_INT_EQ((int)seq, 65535, "ack max seq");
+        ASSERT_INT_EQ((int)status, (int)CPVN_YTM_STATUS_ERR, "ack err status");
+        ASSERT_INT_EQ((int)method, (int)CPVN_YTM_METHOD_PLAY_MEDIA_ID, "ack method play_media_id");
+        ASSERT_TRUE(detail == (CPVN_YTM_DETAIL_EXCEPTION | CPVN_YTM_DETAIL_NO_DELEGATE), "ack detail flags");
+
+        ASSERT_INT_EQ(cpvn_unpack_ytm_ack(ack, NULL, NULL, NULL, NULL), 0, "unpack ack optional NULLs");
+        ASSERT_INT_EQ(cpvn_unpack_ytm_ack(cpvn_pack_ytm_ack(0u, 1u, 1u, 0u), &seq, &status, &method, &detail), -1, "unpack ack seq=0");
+    }
+}
+
 int main(void) {
     test_navigation_intents();
     test_nav_stop_intents();
@@ -1030,6 +1152,7 @@ int main(void) {
     test_v040_time_and_date();
     test_v040_media_and_nav_stop_expanded();
     test_v040_negative_phone_calls();
+    test_v041_ytm_ipc();
 
 
     if (g_tests_failed > 0) {

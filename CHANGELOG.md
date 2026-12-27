@@ -2,6 +2,27 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.4.1] - 2026-12-27
+
+### Added
+- **In-process YouTube Music Darwin-notify IPC header (`core/cpvn_ytm_ipc.h`):**
+  - Pure-C99 header packing 11-char `[A-Za-z0-9_-]` video IDs, 16-bit non-zero sequence numbers (duplicated across `hi`/`lo` for torn-read protection), and 8-bit dispatch flags into `notify_set_state`/`notify_get_state` words.
+  - Packed 64-bit ACK payload with `seq`, `status` (`1=ok`, `2=no`, `3=err`), `method_code`, and `detail_flags`.
+- **Sandbox-safe YouTube Music bridge (`tweak/CarPlayVNVoiceProbe.m`, `tweak/CarPlayVNVoiceProbe.plist`):**
+  - Added `com.google.ios.youtubemusic` to `Filter.Bundles` with strict runtime isolation: never accesses `/var/jb/tmp`, never loads `SiriActivation`, and never hooks Siri/SpringBoard/CarPlay.
+  - Logs strictly to `NSTemporaryDirectory()/carplay-vn-voice-ytm.log` with 256 KB rotation.
+  - Bounded (`<= 80` methods) one-time ObjC runtime introspection for `YTMAppDelegate`, `YTMSceneDelegate`, `YTMCarPlaySceneDelegate`, `YTMCarPlayContentController`, and `YTMDeepLinkController`.
+  - Observe-only passthrough hooks on `YTMAppDelegate -application:openURL:options:`, `YTMSceneDelegate -scene:openURLContexts:`, and `YTMCarPlayContentController -setRootTemplateForCarPlay:` (captures weak controller reference).
+  - Darwin-notify listener `com.hoan.carplayvnvoice.ytm_openurl` on main queue: invokes delegate `application:openURL:options:` directly in-process (bypassing locked FrontBoard/CarBridge drops) with primary AppLink and optional `youtubemusic://` / `https://` fallbacks, posts immediate ACK, and runs a 1.8 s `MPNowPlayingInfoCenter` verification with optional `MRMediaRemoteSendCommand(0, NULL)` resume, secondary plain URL retry, and guarded `playMediaItemID:withCompletion:` fallback.
+- **Daemon `ytm_inprocess` default route (`daemon/CPVNVoiceEngine.{h,m}`):**
+  - Added `ytm_route_mode = ytm_inprocess` as default while preserving `carbridge`, `carbridge_dual`, `phone_only`, and `carplay_native`.
+  - Polls `ytm_openurl.ack` up to 1.2 s (30 ms intervals), wakes `com.google.ios.youtubemusic` via CarPlay open-app bridge (or phone dispatch fallback) with 3.0 s / 500 ms retry on cold start, optionally focuses CarBridge portal after 250 ms, and falls back cleanly to `carbridge_dual` on failure.
+- **Unit tests (`tests/test_vn_voice_core.c`):** Added full C99 test coverage for `cpvn_ytm_ipc.h` pack/unpack, valid alphabet, invalid length/chars, `seq=0`, torn-read mismatch, buffer bounds, and ACK helpers.
+
+### Compatibility
+- SpringBoard and CarPlay bridges remain 100% backward-compatible with v0.4.0 (no `sbreload` required).
+- Phone call exclusion remains strictly intact (zero `tel://` / `INTENT_CALL`).
+
 ## [0.4.0] - 2026-12-26
 
 ### Added

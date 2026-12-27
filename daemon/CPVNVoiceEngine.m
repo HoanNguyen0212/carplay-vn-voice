@@ -16,12 +16,13 @@
 #import <unistd.h>
 
 #include "vn_voice_core.h"
+#include "cpvn_ytm_ipc.h"
 
 #ifndef M_PI
 #define M_PI 3.14159265358979323846
 #endif
 
-NSString *const CPVNVersionString = @"0.4.0";
+NSString *const CPVNVersionString = @"0.4.1";
 NSString *const CPVNPrefsPath = @"/var/jb/var/mobile/Library/Preferences/com.hoan.carplayvnvoice.plist";
 NSString *const CPVNStatePath = @"/var/jb/tmp/carplay-vn-voice-state.json";
 NSString *const CPVNLogPath = @"/var/jb/tmp/carplay-vn-voice-daemon.log";
@@ -49,6 +50,10 @@ const char *const CPVNNotifyCarPlayGoHome = "com.hoan.carplayvnvoice.carplay_goh
 const char *const CPVNNotifyCarPlayGoHomeAck = "com.hoan.carplayvnvoice.carplay_gohome.ack";
 const char *const CPVNNotifyCarPlayDump = "com.hoan.carplayvnvoice.carplay_dump";
 const char *const CPVNNotifyCarPlayDumpAck = "com.hoan.carplayvnvoice.carplay_dump.ack";
+const char *const CPVNNotifyYTMOpenURL = CPVN_NOTIFY_YTM_OPENURL;
+const char *const CPVNNotifyYTMVidHi = CPVN_NOTIFY_YTM_VID_HI;
+const char *const CPVNNotifyYTMVidLo = CPVN_NOTIFY_YTM_VID_LO;
+const char *const CPVNNotifyYTMOpenURLAck = CPVN_NOTIFY_YTM_OPENURL_ACK;
 
 static const uint64_t kCPVNMaxLogBytes = 256u * 1024u;
 static const NSUInteger kCPVNHudMaxBytes = 4096u;
@@ -210,7 +215,7 @@ CPVNConfig CPVNDefaultConfig(void) {
     cfg.ttsConfirmation = YES;
     cfg.hudEnabled = YES;
     strlcpy(cfg.voicePromptMode, "bundled_first", sizeof(cfg.voicePromptMode));
-    strlcpy(cfg.ytmRouteMode, "carbridge", sizeof(cfg.ytmRouteMode));
+    strlcpy(cfg.ytmRouteMode, "ytm_inprocess", sizeof(cfg.ytmRouteMode));
     cfg.ytmCarBridgeBundleID[0] = '\0';
     cfg.carBridgePortalBundleID[0] = '\0';
     cfg.ytmOpenCarBridgePortal = YES;
@@ -233,7 +238,7 @@ NSDictionary<NSString *, id> *CPVNConfigToDict(const CPVNConfig *cfg) {
         @"tts_confirmation": @(cfg->ttsConfirmation),
         @"hud_enabled": @(cfg->hudEnabled),
         @"voice_prompt_mode": [NSString stringWithUTF8String:cfg->voicePromptMode] ?: @"bundled_first",
-        @"ytm_route_mode": [NSString stringWithUTF8String:cfg->ytmRouteMode] ?: @"carbridge",
+        @"ytm_route_mode": [NSString stringWithUTF8String:cfg->ytmRouteMode] ?: @"ytm_inprocess",
         @"ytm_carbridge_bundle_id": [NSString stringWithUTF8String:cfg->ytmCarBridgeBundleID] ?: @"",
         @"carbridge_portal_bundle_id": [NSString stringWithUTF8String:cfg->carBridgePortalBundleID] ?: @"",
         @"ytm_open_carbridge_portal": @(cfg->ytmOpenCarBridgePortal),
@@ -466,6 +471,10 @@ typedef NS_ENUM(NSInteger, CPVNVoiceState) {
 @property (nonatomic, assign) int carPlayGoHomeAckToken;
 @property (nonatomic, assign) int carPlayDumpNotifyToken;
 @property (nonatomic, assign) int carPlayDumpAckToken;
+@property (nonatomic, assign) int ytmVidHiToken;
+@property (nonatomic, assign) int ytmVidLoToken;
+@property (nonatomic, assign) int ytmOpenURLAckToken;
+@property (nonatomic, assign) uint16_t ytmSeq;
 @property (nonatomic, assign) float lastNonZeroVolume;
 
 @property (nonatomic, strong, nullable) SFSpeechRecognizer *speechRecognizer;
@@ -513,6 +522,11 @@ typedef NS_ENUM(NSInteger, CPVNVoiceState) {
         _carPlayGoHomeAckToken = NOTIFY_TOKEN_INVALID;
         _carPlayDumpNotifyToken = NOTIFY_TOKEN_INVALID;
         _carPlayDumpAckToken = NOTIFY_TOKEN_INVALID;
+        _ytmVidHiToken = NOTIFY_TOKEN_INVALID;
+        _ytmVidLoToken = NOTIFY_TOKEN_INVALID;
+        _ytmOpenURLAckToken = NOTIFY_TOKEN_INVALID;
+        _ytmSeq = (uint16_t)(CPVNUptimeMs() & 0xFFFFu);
+        if (_ytmSeq == 0) _ytmSeq = 1;
         _lastNonZeroVolume = 0.5f;
         _sttReplacements = @{};
         _placeAliases = @{};
@@ -546,6 +560,18 @@ typedef NS_ENUM(NSInteger, CPVNVoiceState) {
     if (_carPlayDumpAckToken != NOTIFY_TOKEN_INVALID) {
         notify_cancel(_carPlayDumpAckToken);
         _carPlayDumpAckToken = NOTIFY_TOKEN_INVALID;
+    }
+    if (_ytmVidHiToken != NOTIFY_TOKEN_INVALID) {
+        notify_cancel(_ytmVidHiToken);
+        _ytmVidHiToken = NOTIFY_TOKEN_INVALID;
+    }
+    if (_ytmVidLoToken != NOTIFY_TOKEN_INVALID) {
+        notify_cancel(_ytmVidLoToken);
+        _ytmVidLoToken = NOTIFY_TOKEN_INVALID;
+    }
+    if (_ytmOpenURLAckToken != NOTIFY_TOKEN_INVALID) {
+        notify_cancel(_ytmOpenURLAckToken);
+        _ytmOpenURLAckToken = NOTIFY_TOKEN_INVALID;
     }
     pthread_mutex_destroy(&_prefsMutex);
 }
@@ -670,8 +696,9 @@ static NSDictionary<NSString *, NSString *> *CPVNSanitizeStringDict(id raw, BOOL
             v = dict[@"ytm_route_mode"];
             if ([v isKindOfClass:[NSString class]]) {
                 NSString *m = [[(NSString *)v stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]] lowercaseString];
-                if ([m isEqualToString:@"carbridge"] || [m isEqualToString:@"carbridge_dual"] ||
-                    [m isEqualToString:@"phone_only"] || [m isEqualToString:@"carplay_native"]) {
+                if ([m isEqualToString:@"ytm_inprocess"] || [m isEqualToString:@"carbridge"] ||
+                    [m isEqualToString:@"carbridge_dual"] || [m isEqualToString:@"phone_only"] ||
+                    [m isEqualToString:@"carplay_native"]) {
                     strlcpy(cfg.ytmRouteMode, m.UTF8String, sizeof(cfg.ytmRouteMode));
                 }
             }
@@ -825,7 +852,7 @@ static NSDictionary<NSString *, NSString *> *CPVNSanitizeStringDict(id raw, BOOL
         @"hud_enabled": @(cfg.hudEnabled),
         @"intercept_carplay_btn5": @(cfg.interceptCarPlayBtn5),
         @"carplay_startup_grace_sec": @(cfg.carPlayStartupGraceSec),
-        @"ytm_route_mode": [NSString stringWithUTF8String:cfg.ytmRouteMode] ?: @"carbridge",
+        @"ytm_route_mode": [NSString stringWithUTF8String:cfg.ytmRouteMode] ?: @"ytm_inprocess",
         @"speech": @{
             @"locale_supported": @(localeSupported),
             @"matched_locale": viLoc.localeIdentifier ?: @"",
@@ -1713,7 +1740,233 @@ static NSDictionary<NSString *, NSString *> *CPVNSanitizeStringDict(id raw, BOOL
     return @{ @"ok": @(ok), @"method": @"springboard_bridge", @"scheme": scheme };
 }
 
+static NSString *CPVNExtractVideoIDFromURL(NSURL *url) {
+    if (!url) {
+        return nil;
+    }
+    NSURLComponents *comps = [NSURLComponents componentsWithURL:url resolvingAgainstBaseURL:NO];
+    for (NSURLQueryItem *item in comps.queryItems) {
+        if ([item.name isEqualToString:@"v"] && item.value.length == CPVN_YTM_VIDEO_ID_LEN) {
+            const char *c = item.value.UTF8String;
+            if (c && cpvn_ytm_is_valid_video_id(c)) {
+                return item.value;
+            }
+        }
+    }
+    return nil;
+}
+
+- (NSDictionary<NSString *, id> *)dispatchYTMCarBridgeDualURL:(NSURL *)url
+                                                       urlStr:(NSString *)urlStr
+                                                       scheme:(NSString *)scheme
+                                                    routeMode:(NSString *)routeMode {
+    NSMutableDictionary *phoneRes = [[self dispatchURLOnPhone:url scheme:scheme] mutableCopy];
+    phoneRes[@"ytm_route_mode"] = routeMode ?: @"carbridge_dual";
+    if ([phoneRes[@"ok"] boolValue]) {
+        usleep(200000);
+        NSDictionary *cbAuto = [self dispatchURLStringViaCarPlay:urlStr scheme:scheme preferredBundle:@"__carbridge__"];
+        if (cbAuto) {
+            phoneRes[@"carplay_openurl"] = cbAuto;
+        }
+    }
+    return phoneRes;
+}
+
+- (NSDictionary<NSString *, id> *)dispatchYTMInProcessForVideoID:(NSString *)videoId
+                                                          scheme:(NSString *)scheme
+                                                     fallbackURL:(NSString *)urlStr
+                                                          config:(const CPVNConfig *)cfg {
+    const char *vidCStr = videoId.UTF8String;
+    if (!vidCStr || !cpvn_ytm_is_valid_video_id(vidCStr)) {
+        return @{
+            @"ok": @NO,
+            @"method": @"ytm_inprocess",
+            @"ytm_route_mode": @"ytm_inprocess",
+            @"reason": @"invalid_video_id"
+        };
+    }
+
+    uint16_t seq = 0;
+    int hiTok = NOTIFY_TOKEN_INVALID;
+    int loTok = NOTIFY_TOKEN_INVALID;
+    int ackTok = NOTIFY_TOKEN_INVALID;
+    @synchronized (self) {
+        uint16_t nextSeq = (uint16_t)(self.ytmSeq + 1u);
+        if (nextSeq == 0u) {
+            nextSeq = 1u;
+        }
+        self.ytmSeq = nextSeq;
+        seq = nextSeq;
+
+        if (self.ytmVidHiToken == NOTIFY_TOKEN_INVALID) {
+            int tok = NOTIFY_TOKEN_INVALID;
+            if (notify_register_check(CPVNNotifyYTMVidHi, &tok) == NOTIFY_STATUS_OK) {
+                self.ytmVidHiToken = tok;
+            }
+        }
+        if (self.ytmVidLoToken == NOTIFY_TOKEN_INVALID) {
+            int tok = NOTIFY_TOKEN_INVALID;
+            if (notify_register_check(CPVNNotifyYTMVidLo, &tok) == NOTIFY_STATUS_OK) {
+                self.ytmVidLoToken = tok;
+            }
+        }
+        if (self.ytmOpenURLAckToken == NOTIFY_TOKEN_INVALID) {
+            int tok = NOTIFY_TOKEN_INVALID;
+            if (notify_register_check(CPVNNotifyYTMOpenURLAck, &tok) == NOTIFY_STATUS_OK) {
+                self.ytmOpenURLAckToken = tok;
+            }
+        }
+        hiTok = self.ytmVidHiToken;
+        loTok = self.ytmVidLoToken;
+        ackTok = self.ytmOpenURLAckToken;
+    }
+
+    if (hiTok == NOTIFY_TOKEN_INVALID || loTok == NOTIFY_TOKEN_INVALID || ackTok == NOTIFY_TOKEN_INVALID) {
+        CPVNAppendLog([NSString stringWithFormat:@"ytm_inprocess seq=%u vid=%@ ok=0 reason=notify_register_failed", seq, videoId]);
+        return @{
+            @"ok": @NO,
+            @"method": @"ytm_inprocess",
+            @"ytm_route_mode": @"ytm_inprocess",
+            @"video_id": videoId,
+            @"seq": @(seq),
+            @"reason": @"notify_register_failed"
+        };
+    }
+
+    uint8_t flags = CPVN_YTM_DEFAULT_FLAGS; /* 0x0D: radio | force_play_if_paused | allow_fallback_urls */
+    uint64_t hi = 0;
+    uint64_t lo = 0;
+    if (cpvn_pack_ytm_ipc(vidCStr, seq, flags, &hi, &lo) != 0) {
+        return @{
+            @"ok": @NO,
+            @"method": @"ytm_inprocess",
+            @"ytm_route_mode": @"ytm_inprocess",
+            @"video_id": videoId,
+            @"seq": @(seq),
+            @"reason": @"ipc_pack_failed"
+        };
+    }
+
+    uint32_t rcHi = notify_set_state(hiTok, hi);
+    uint32_t rcLo = notify_set_state(loTok, lo);
+    uint32_t rcPost = (rcHi == NOTIFY_STATUS_OK && rcLo == NOTIFY_STATUS_OK) ? notify_post(CPVNNotifyYTMOpenURL) : rcHi;
+    if (rcHi != NOTIFY_STATUS_OK || rcLo != NOTIFY_STATUS_OK || rcPost != NOTIFY_STATUS_OK) {
+        CPVNAppendLog([NSString stringWithFormat:@"ytm_inprocess seq=%u vid=%@ ok=0 reason=notify_post_failed hi=%u lo=%u post=%u",
+                       seq, videoId, rcHi, rcLo, rcPost]);
+        return @{
+            @"ok": @NO,
+            @"method": @"ytm_inprocess",
+            @"ytm_route_mode": @"ytm_inprocess",
+            @"video_id": videoId,
+            @"seq": @(seq),
+            @"reason": @"notify_post_failed"
+        };
+    }
+
+    BOOL gotAck = NO;
+    BOOL woke = NO;
+    uint8_t ackStatus = 0;
+    uint8_t ackMethod = 0;
+    uint32_t ackDetail = 0;
+
+    /* Initial wait: up to 1.2s (30ms poll) for running YouTube Music process */
+    double deadline = CPVNMonotonicSeconds() + 1.20;
+    while (CPVNMonotonicSeconds() < deadline) {
+        usleep(30000);
+        uint64_t ackState = 0;
+        if (notify_get_state(ackTok, &ackState) == NOTIFY_STATUS_OK) {
+            uint16_t aSeq = 0;
+            uint8_t aSt = 0;
+            uint8_t aMeth = 0;
+            uint32_t aDet = 0;
+            if (cpvn_unpack_ytm_ack(ackState, &aSeq, &aSt, &aMeth, &aDet) == 0 && aSeq == seq) {
+                gotAck = YES;
+                ackStatus = aSt;
+                ackMethod = aMeth;
+                ackDetail = aDet;
+                break;
+            }
+        }
+    }
+
+    /* Cold-start wake + retry up to 3.0s (re-posting every 500ms) */
+    if (!gotAck) {
+        woke = YES;
+        NSDictionary *wakeRes = [self requestCarPlayOpenApp:@"com.google.ios.youtubemusic"];
+        BOOL wakeOk = [wakeRes[@"ok"] boolValue];
+        if (!wakeOk && urlStr.length > 0) {
+            NSURL *fbUrl = [NSURL URLWithString:urlStr];
+            if (fbUrl) {
+                (void)[self dispatchURLOnPhone:fbUrl scheme:scheme ?: @"vnd.youtube.music"];
+            }
+        }
+        double retryEnd = CPVNMonotonicSeconds() + 3.00;
+        double nextPost = CPVNMonotonicSeconds() + 0.50;
+        while (CPVNMonotonicSeconds() < retryEnd) {
+            double now = CPVNMonotonicSeconds();
+            if (now >= nextPost) {
+                (void)notify_set_state(hiTok, hi);
+                (void)notify_set_state(loTok, lo);
+                (void)notify_post(CPVNNotifyYTMOpenURL);
+                nextPost = now + 0.50;
+            }
+            usleep(30000);
+            uint64_t ackState = 0;
+            if (notify_get_state(ackTok, &ackState) == NOTIFY_STATUS_OK) {
+                uint16_t aSeq = 0;
+                uint8_t aSt = 0;
+                uint8_t aMeth = 0;
+                uint32_t aDet = 0;
+                if (cpvn_unpack_ytm_ack(ackState, &aSeq, &aSt, &aMeth, &aDet) == 0 && aSeq == seq) {
+                    gotAck = YES;
+                    ackStatus = aSt;
+                    ackMethod = aMeth;
+                    ackDetail = aDet;
+                    break;
+                }
+            }
+        }
+    }
+
+    BOOL ok = (gotAck && ackStatus == CPVN_YTM_STATUS_OK);
+    CPVNAppendLog([NSString stringWithFormat:@"ytm_inprocess seq=%u vid=%@ ok=%d status=%u method=%u detail=0x%08x woke=%d",
+                   seq, videoId, ok ? 1 : 0, ackStatus, ackMethod, ackDetail, woke ? 1 : 0]);
+
+    NSMutableDictionary<NSString *, id> *res = [@{
+        @"ok": @(ok),
+        @"method": @"ytm_inprocess",
+        @"ytm_route_mode": @"ytm_inprocess",
+        @"scheme": scheme ?: @"vnd.youtube.music",
+        @"video_id": videoId,
+        @"seq": @(seq),
+        @"status": @(ackStatus),
+        @"method_code": @(ackMethod),
+        @"detail_flags": @(ackDetail),
+        @"woke": @(woke)
+    } mutableCopy];
+
+    if (ok) {
+        if (cfg && cfg->ytmOpenCarBridgePortal) {
+            usleep(250000);
+            NSString *focusScheme = ([scheme isEqualToString:@"youtube"] || [scheme isEqualToString:@"vnd.youtube"])
+                ? @"youtube"
+                : @"youtubemusic";
+            NSDictionary *focusRes = [self requestCarPlayFocusForScheme:focusScheme];
+            if (focusRes) {
+                res[@"carplay_focus"] = focusRes;
+            }
+        }
+    } else {
+        res[@"reason"] = gotAck ? @"ytm_rejected" : @"timeout";
+    }
+    return res;
+}
+
 - (NSDictionary<NSString *, id> *)dispatchURLString:(NSString *)urlStr {
+    return [self dispatchURLString:urlStr videoID:nil];
+}
+
+- (NSDictionary<NSString *, id> *)dispatchURLString:(NSString *)urlStr videoID:(nullable NSString *)videoID {
     NSString *scheme = CPVNAllowedScheme(urlStr);
     if (!scheme) {
         CPVNAppendLog(@"openurl scheme=rejected ok=0");
@@ -1725,8 +1978,9 @@ static NSDictionary<NSString *, NSString *> *CPVNSanitizeStringDict(id raw, BOOL
         return @{ @"ok": @NO, @"method": @"none", @"reason": @"invalid_url" };
     }
 
-    BOOL isYTM = ([scheme isEqualToString:@"youtubemusic"] ||
-                  [scheme isEqualToString:@"vnd.youtube.music"] ||
+    BOOL isYTMMusic = ([scheme isEqualToString:@"youtubemusic"] ||
+                       [scheme isEqualToString:@"vnd.youtube.music"]);
+    BOOL isYTM = (isYTMMusic ||
                   [scheme isEqualToString:@"youtube"] ||
                   [scheme isEqualToString:@"vnd.youtube"]);
     if (isYTM) {
@@ -1734,7 +1988,38 @@ static NSDictionary<NSString *, NSString *> *CPVNSanitizeStringDict(id raw, BOOL
             ? @"youtube"
             : @"youtubemusic";
         CPVNConfig cfg = [self loadConfig];
-        NSString *routeMode = [NSString stringWithUTF8String:cfg.ytmRouteMode] ?: @"carbridge";
+        NSString *routeMode = [NSString stringWithUTF8String:cfg.ytmRouteMode] ?: @"ytm_inprocess";
+        if ([routeMode isEqualToString:@"ytm_inprocess"] && isYTMMusic) {
+            NSString *effectiveVid = nil;
+            if (videoID && videoID.length == CPVN_YTM_VIDEO_ID_LEN && cpvn_ytm_is_valid_video_id(videoID.UTF8String)) {
+                effectiveVid = videoID;
+            } else {
+                effectiveVid = CPVNExtractVideoIDFromURL(url);
+            }
+            if (effectiveVid) {
+                NSDictionary *inprocRes = [self dispatchYTMInProcessForVideoID:effectiveVid
+                                                                        scheme:scheme
+                                                                   fallbackURL:urlStr
+                                                                        config:&cfg];
+                if ([inprocRes[@"ok"] boolValue]) {
+                    return inprocRes;
+                }
+                NSMutableDictionary *fbRes = [[self dispatchYTMCarBridgeDualURL:url
+                                                                         urlStr:urlStr
+                                                                         scheme:scheme
+                                                                      routeMode:routeMode] mutableCopy];
+                fbRes[@"ytm_inprocess"] = inprocRes;
+                fbRes[@"fallback_route_mode"] = @"carbridge_dual";
+                return fbRes;
+            }
+            NSMutableDictionary *fbRes = [[self dispatchYTMCarBridgeDualURL:url
+                                                                     urlStr:urlStr
+                                                                     scheme:scheme
+                                                                  routeMode:routeMode] mutableCopy];
+            fbRes[@"fallback_route_mode"] = @"carbridge_dual";
+            fbRes[@"ytm_inprocess_skipped"] = @"missing_video_id";
+            return fbRes;
+        }
         if ([routeMode isEqualToString:@"phone_only"]) {
             NSMutableDictionary *res = [[self dispatchURLOnPhone:url scheme:scheme] mutableCopy];
             res[@"ytm_route_mode"] = routeMode;
@@ -1769,16 +2054,7 @@ static NSDictionary<NSString *, NSString *> *CPVNSanitizeStringDict(id raw, BOOL
             return phoneRes;
         }
         if ([routeMode isEqualToString:@"carbridge_dual"]) {
-            NSMutableDictionary *phoneRes = [[self dispatchURLOnPhone:url scheme:scheme] mutableCopy];
-            phoneRes[@"ytm_route_mode"] = routeMode;
-            if ([phoneRes[@"ok"] boolValue]) {
-                usleep(200000);
-                NSDictionary *cbAuto = [self dispatchURLStringViaCarPlay:urlStr scheme:scheme preferredBundle:@"__carbridge__"];
-                if (cbAuto) {
-                    phoneRes[@"carplay_openurl"] = cbAuto;
-                }
-            }
-            return phoneRes;
+            return [self dispatchYTMCarBridgeDualURL:url urlStr:urlStr scheme:scheme routeMode:routeMode];
         }
         /* carplay_native: fall through to native CARDashboard first */
     }
@@ -2551,7 +2827,8 @@ static void CPVNErrorHudAndVoice(NSString *reason, NSString **outHudTitle, NSStr
                 res[@"reason"] = @"missing_url";
                 return;
             }
-            NSDictionary *disp = [self dispatchURLString:urlStr];
+            NSString *videoId = [res[@"video_id"] isKindOfClass:[NSString class]] ? (NSString *)res[@"video_id"] : nil;
+            NSDictionary *disp = [self dispatchURLString:urlStr videoID:videoId];
             BOOL dispOk = [disp[@"ok"] boolValue];
             res[@"ok"] = @(dispOk);
             res[@"dispatch"] = disp ?: @{};
