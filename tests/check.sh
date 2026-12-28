@@ -149,7 +149,7 @@ if hits:
 print(f"  OK: scanned {len(rel_files)} files, 0 findings")
 PY
 
-echo "[6/6] Checking v0.5.1 bubble, nav return, YTM plain-primary, godashboard & safety invariants..."
+echo "[6/6] Checking v0.5.2 bubble, nav return, YTM 0x40 auto-wake, verify grace, godashboard & safety invariants..."
 python3 - "$ROOT_DIR" <<'PY'
 import os
 import re
@@ -179,6 +179,12 @@ for needle in (
     "YTM_COLD_RETRY_WAIT",
     "gYTMInFlightSeq",
     "if (preferYTM || !radio)",
+    "none_already_dash",
+    "verifyDelaySec = 2.5;",
+    "verify2DelaySec = 2.0;",
+    "YTM_VERIFY_LOADING",
+    "YTM_VERIFY_GRACE",
+    "YTM_VERIFY_SUPERSEDED",
 ):
     assert needle in tweak, f"Missing in tweak/CarPlayVNVoiceProbe.m: {needle}"
 assert "primaryWasApplink" not in tweak, "Stale primaryWasApplink gate still present in tweak"
@@ -197,11 +203,22 @@ for needle in (
     "carplay-vn-voice-recent-ytm.json",
     "daemon_started",
     "deactivateAudioSessionLockedNotifyOthers:",
+    "allowCarPlayWake:",
+    "CPVN_YTM_DETAIL_CARPLAY_CTRL_PRESENT",
+    "ytm_inprocess_carplay_wake",
+    "reason=missing_0x40",
+    "ytm_inprocess_carplay_wake_godash",
 ):
     assert needle in engine_m, f"Missing in daemon/CPVNVoiceEngine.m: {needle}"
 
 assert '"godashboard"' in main_m, "Missing godashboard CLI in daemon/main.m"
 assert "markDaemonStarted" in main_m, "Missing markDaemonStarted in daemon/main.m"
+
+# Safety rule: core/cpvn_ytm_ipc.h must remain completely unchanged
+import hashlib
+ipc_path = os.path.join(root, "core/cpvn_ytm_ipc.h")
+ipc_sha = hashlib.sha256(open(ipc_path, "rb").read()).hexdigest()
+assert ipc_sha == "023f446ea3b71a42d96380ded91ccdee6d945ac4a741dca21c1c9d6ef14728b4", f"core/cpvn_ytm_ipc.h modified! sha={ipc_sha}"
 
 # Safety rule: ZERO tel:// or INTENT_CALL in core/ and daemon/
 for sub in ("core", "daemon"):
@@ -213,7 +230,7 @@ for sub in ("core", "daemon"):
             assert "tel://" not in txt, f"Forbidden tel:// in {sub}/{fn}"
             assert "INTENT_CALL" not in txt, f"Forbidden INTENT_CALL in {sub}/{fn}"
 
-print("  OK: v0.5.1 bubble (44x44/34), nav return default NO, YTM plain primary, godashboard iOS 15.8.8, and safety invariants verified")
+print("  OK: v0.5.2 0x40 auto-wake, verify 2.5s/1.5s/2.0s + superseded guard, onDash followup, cpvn_ytm_ipc.h immutable, and safety invariants verified")
 PY
 
 echo "ALL CHECKS PASSED"

@@ -1294,6 +1294,47 @@ static void test_v051_natural_music_phrases(void) {
     ASSERT_INT_EQ(cpvn_is_genre_mix_query("Cắt đôi nỗi sầu"), 0, "v051 specific song not genre mix");
 }
 
+static void test_v052_ytm_ack_detail_guards(void) {
+    uint16_t seq = 0;
+    uint8_t status = 0;
+    uint8_t method = 0;
+    uint32_t detail = 0;
+
+    /* Live trap detail=0x2c: BACKGROUND(0x04) | DELEGATE_OK(0x08) | NOWPLAYING(0x20), missing CARPLAY_CTRL(0x40) */
+    ASSERT_INT_EQ(cpvn_unpack_ytm_ack(
+                      cpvn_pack_ytm_ack(25102u, CPVN_YTM_STATUS_OK, CPVN_YTM_METHOD_PLAIN_YTM, 0x2cu),
+                      &seq, &status, &method, &detail),
+                  0,
+                  "v052 unpack 0x2c");
+    ASSERT_INT_EQ((int)(detail & CPVN_YTM_DETAIL_CARPLAY_CTRL_PRESENT), 0, "v052 0x2c missing 0x40 triggers wake");
+
+    /* Healthy live detail=0x6c: BACKGROUND(0x04) | DELEGATE_OK(0x08) | NOWPLAYING(0x20) | CARPLAY_CTRL(0x40) */
+    ASSERT_INT_EQ(cpvn_unpack_ytm_ack(
+                      cpvn_pack_ytm_ack(25102u, CPVN_YTM_STATUS_OK, CPVN_YTM_METHOD_PLAIN_YTM, 0x6cu),
+                      &seq, &status, &method, &detail),
+                  0,
+                  "v052 unpack 0x6c");
+    ASSERT_TRUE((detail & CPVN_YTM_DETAIL_CARPLAY_CTRL_PRESENT) != 0u, "v052 0x6c has 0x40 no wake");
+
+    /* Live wake duplicate ACK detail=0xe9: 0x69 | DUPLICATE_SEQ(0x80) still preserves 0x40 */
+    ASSERT_INT_EQ(cpvn_unpack_ytm_ack(
+                      cpvn_pack_ytm_ack(8054u, CPVN_YTM_STATUS_OK, CPVN_YTM_METHOD_PLAIN_YTM, 0xe9u),
+                      &seq, &status, &method, &detail),
+                  0,
+                  "v052 unpack 0xe9");
+    ASSERT_INT_EQ((int)seq, 8054, "v052 0xe9 seq");
+    ASSERT_TRUE((detail & CPVN_YTM_DETAIL_DUPLICATE_SEQ) != 0u, "v052 0xe9 dup bit set");
+    ASSERT_TRUE((detail & CPVN_YTM_DETAIL_CARPLAY_CTRL_PRESENT) != 0u, "v052 0xe9 preserves 0x40");
+
+    /* Cold-start active ACK detail=0x49: ACTIVE(0x01) | DELEGATE_OK(0x08) | CARPLAY_CTRL(0x40) */
+    ASSERT_INT_EQ(cpvn_unpack_ytm_ack(
+                      cpvn_pack_ytm_ack(3209u, CPVN_YTM_STATUS_OK, CPVN_YTM_METHOD_PLAIN_YTM, 0x49u),
+                      &seq, &status, &method, &detail),
+                  0,
+                  "v052 unpack 0x49");
+    ASSERT_TRUE((detail & CPVN_YTM_DETAIL_CARPLAY_CTRL_PRESENT) != 0u, "v052 0x49 has 0x40");
+}
+
 int main(void) {
     test_navigation_intents();
     test_nav_stop_intents();
@@ -1318,6 +1359,7 @@ int main(void) {
     test_v041_ytm_ipc();
     test_v042_genre_mix_and_multi_video_ids();
     test_v051_natural_music_phrases();
+    test_v052_ytm_ack_detail_guards();
 
     if (g_tests_failed > 0) {
         fprintf(stderr, "FAILED: %d/%d assertions failed\n", g_tests_failed, g_tests_run);

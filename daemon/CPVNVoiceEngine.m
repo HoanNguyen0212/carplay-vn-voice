@@ -22,7 +22,7 @@
 #define M_PI 3.14159265358979323846
 #endif
 
-NSString *const CPVNVersionString = @"0.5.1";
+NSString *const CPVNVersionString = @"0.5.2";
 NSString *const CPVNPrefsPath = @"/var/jb/var/mobile/Library/Preferences/com.hoan.carplayvnvoice.plist";
 NSString *const CPVNStatePath = @"/var/jb/tmp/carplay-vn-voice-state.json";
 NSString *const CPVNRecentYTMPath = @"/var/jb/tmp/carplay-vn-voice-recent-ytm.json";
@@ -2133,6 +2133,18 @@ static NSString *CPVNExtractVideoIDFromURL(NSURL *url) {
                                                           scheme:(NSString *)scheme
                                                      fallbackURL:(NSString *)urlStr
                                                           config:(const CPVNConfig *)cfg {
+    return [self dispatchYTMInProcessForVideoID:videoId
+                                         scheme:scheme
+                                    fallbackURL:urlStr
+                                         config:cfg
+                               allowCarPlayWake:YES];
+}
+
+- (NSDictionary<NSString *, id> *)dispatchYTMInProcessForVideoID:(NSString *)videoId
+                                                          scheme:(NSString *)scheme
+                                                     fallbackURL:(NSString *)urlStr
+                                                          config:(const CPVNConfig *)cfg
+                                                allowCarPlayWake:(BOOL)allowCarPlayWake {
     const char *vidCStr = videoId.UTF8String;
     if (!vidCStr || !cpvn_ytm_is_valid_video_id(vidCStr)) {
         return @{
@@ -2259,14 +2271,14 @@ static NSString *CPVNExtractVideoIDFromURL(NSURL *url) {
             }
         }
         double retryEnd = CPVNMonotonicSeconds() + 7.00;
-        double nextPost = CPVNMonotonicSeconds() + 0.35;
+        double nextPost = CPVNMonotonicSeconds() + 0.60;
         while (CPVNMonotonicSeconds() < retryEnd) {
             double now = CPVNMonotonicSeconds();
             if (now >= nextPost) {
                 (void)notify_set_state(hiTok, hi);
                 (void)notify_set_state(loTok, lo);
                 (void)notify_post(CPVNNotifyYTMOpenURL);
-                nextPost = now + 0.35;
+                nextPost = now + 0.60;
             }
             usleep(30000);
             uint64_t ackState = 0;
@@ -2306,6 +2318,42 @@ static NSString *CPVNExtractVideoIDFromURL(NSURL *url) {
         @"prefer_ytm": @YES,
         @"elapsed_ms": @(elapsedMs)
     } mutableCopy];
+
+    if (ok && allowCarPlayWake && (ackDetail & CPVN_YTM_DETAIL_CARPLAY_CTRL_PRESENT) == 0u) {
+        CPVNAppendLog([NSString stringWithFormat:@"ytm_inprocess_carplay_wake seq=%u vid=%@ detail=0x%08x reason=missing_0x40",
+                       seq, videoId, ackDetail]);
+        NSDictionary *wakeRes = [self requestCarPlayOpenApp:@"com.google.ios.youtubemusic"];
+        BOOL wakeOk = [wakeRes[@"ok"] boolValue];
+        NSString *wakeReason = [wakeRes[@"reason"] isKindOfClass:[NSString class]] ? (NSString *)wakeRes[@"reason"] : @"?";
+        CPVNAppendLog([NSString stringWithFormat:@"ytm_inprocess_carplay_wake_openapp seq=%u ok=%d reason=%@",
+                       seq, wakeOk ? 1 : 0, wakeReason]);
+        usleep(1000000);
+        NSDictionary *retryRes = [self dispatchYTMInProcessForVideoID:videoId
+                                                             scheme:scheme
+                                                        fallbackURL:urlStr
+                                                             config:cfg
+                                                   allowCarPlayWake:NO];
+        NSMutableDictionary<NSString *, id> *merged = [retryRes mutableCopy] ?: [NSMutableDictionary dictionary];
+        merged[@"carplay_wake_retry"] = @YES;
+        merged[@"carplay_wake_reason"] = @"missing_0x40";
+        merged[@"carplay_wake_initial_detail"] = @(ackDetail);
+        if (wakeRes) {
+            merged[@"carplay_wake_openapp"] = wakeRes;
+        }
+        if (cfg && cfg->keepSplitDashboard && wakeOk && [retryRes[@"ok"] boolValue]) {
+            usleep(900000);
+            NSDictionary *dashRes = [self requestCarPlayGoDashboard];
+            if (dashRes) {
+                merged[@"carplay_godashboard"] = dashRes;
+            }
+            CPVNAppendLog([NSString stringWithFormat:@"ytm_inprocess_carplay_wake_godash seq=%@ ok=%d code=%@ reason=%@",
+                           retryRes[@"seq"] ?: @0,
+                           [dashRes[@"ok"] boolValue] ? 1 : 0,
+                           dashRes[@"code"] ?: @"-",
+                           [dashRes[@"reason"] isKindOfClass:[NSString class]] ? (NSString *)dashRes[@"reason"] : @"?"]);
+        }
+        return merged;
+    }
 
     if (ok) {
         if (cfg && cfg->keepSplitDashboard) {

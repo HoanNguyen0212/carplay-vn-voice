@@ -14,7 +14,7 @@ Dự án này **độc lập hoàn toàn** với:
 
 Tweak (`CarPlayVNVoiceProbe.dylib`) chỉ lọc đúng hai process: `com.apple.springboard` và `com.apple.CarPlayApp`, và mặc định chỉ chặn khi `enabled == YES` và đang trong CarPlay với nút thoại vô-lăng `buttonIdentifier == 6` (nút Home/CarPlay `5`, nút Home/Side/Headset Siri `1`–`4`, và sử dụng ngoài CarPlay được bỏ qua hoàn toàn; có thể bật lại `intercept_carplay_btn5` nếu cần).
 
-## Kiến trúc v0.5.1 (Unified Rootless Package)
+## Kiến trúc v0.5.2 (Unified Rootless Package)
 
 - **Tweak (`tweak/`):** `/var/jb/Library/MobileSubstrate/DynamicLibraries/CarPlayVNVoiceProbe.dylib` (+ `.plist` filter)
   - Chặn nút thoại vô-lăng CX-5 (`buttonIdentifier == 6` mặc định; `5` mặc định tắt để không kích hoạt nhầm khi CarPlay khởi động hoặc bấm nút Home) ở `SiriLongPressButtonSource` (CarPlay) và toàn bộ 10 selector `SiriActivationService` (SpringBoard), phát Darwin notification `com.hoan.carplayvnvoice.trigger` có khử trùng lặp liên tiến trình qua `com.hoan.carplayvnvoice.trigger.ts` và cửa sổ chờ khởi động CarPlay `carplay_startup_grace_sec` (`com.hoan.carplayvnvoice.carplay_init_ts`, `CLOCK_UPTIME_RAW`).
@@ -75,7 +75,7 @@ FINALPACKAGE=1 THEOS_PACKAGE_SCHEME=rootless THEOS_PACKAGE_COMPRESSION_TYPE=gzip
 sha256sum -c SHA256SUMS
 
 # Cài đặt / nâng cấp trực tiếp từ bản cũ
-dpkg -i com.hoan.carplayvnvoice_0.5.1_iphoneos-arm64.deb
+dpkg -i com.hoan.carplayvnvoice_0.5.2_iphoneos-arm64.deb
 sbreload
 
 # Kiểm tra môi trường chỉ đọc

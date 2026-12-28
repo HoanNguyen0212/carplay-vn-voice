@@ -2,6 +2,22 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.5.2] - 2026-12-28
+
+### Fixed
+- **Auto-wake guard for missing YouTube Music CarPlay controller (`detail & 0x40 == 0`) (`daemon/CPVNVoiceEngine.m`):**
+  - When `ytm_inprocess` returns `ok=1` without `CPVN_YTM_DETAIL_CARPLAY_CTRL_PRESENT` (`0x40`, e.g. `detail=0x2c` when YTM runs in background without `OBS_CP_SET_ROOT`), the daemon now automatically wakes `com.google.ios.youtubemusic` **once** via `requestCarPlayOpenApp`, waits `1.0 s` for CarPlay controller attachment, re-dispatches `ytm_inprocess` with a fresh `seq` (`ytm_inprocess_carplay_wake reason=missing_0x40`, capped at 1 retry via `allowCarPlayWake:NO`), and returns smoothly to Split-Screen Dashboard after `0.9 s` settle when `keep_split_dashboard` is `YES`.
+  - Widened cold-start wake Darwin-notify re-post interval from `0.35 s` to `0.60 s` (keeping `30 ms` ACK polling) to reduce redundant `YTM_OPENURL_INFLIGHT` / `YTM_OPENURL_DUP` (`0x80`) notification bursts observed during live `seq=3209` and `seq=8054` wakes.
+- **5SE MediaRemote verify latency, loading grace & superseded-seq guard (`tweak/CarPlayVNVoiceProbe.m`):**
+  - Tuned `YTM_VERIFY` from `1.8 s` to `2.5 s` and `YTM_VERIFY2` from `1.0 s` to `2.0 s` based on live iPhone 5SE background MediaRemote latency (where 8/11 switches fired premature retries at `1.8 s` and 3/4 `VERIFY2 changed=0` tracks actually succeeded before the next request).
+  - Added a `1.5 s` `YTM_VERIFY_LOADING` grace re-check (`YTM_VERIFY_GRACE`) when playback is transitioning (`before_rate < 0.1 && after_rate > 0.5`, matching `seq=25097`/`25099`/`25100`/`25102`) or when `before_title`/`after_title` are both empty while `after_rate > 0.5`, avoiding redundant `YTM_RETRY_PLAIN` calls that race an in-progress track load.
+  - Guarded `YTM_VERIFY`, `YTM_VERIFY_GRACE`, and `YTM_VERIFY2` with `gYTMLastHandledSeq != seq` (`YTM_VERIFY_SUPERSEDED`) so delayed retries/force-play for an older track never overwrite a newer request.
+- **`CARPLAY_GODASH_FOLLOWUP` unnecessary page reset (`tweak/CarPlayVNVoiceProbe.m`):**
+  - On iOS 15.8.8, Split-Screen Dashboard reports `page=100` with `_onDashboardPage == YES` (`onDash=1`). The `0.35 s` follow-up now checks `(hasOnDash2 && onDash2) || (hasP2 && p2 == 100)` and logs `switched=none_already_dash` instead of calling `setCurrentPageIndex:0`.
+
+### Tests
+- Added `test_v052_ytm_ack_detail_guards()` in `tests/test_vn_voice_core.c` covering live ACK detail bitmasks (`0x2c`, `0x6c`, `0xe9`, `0x49`) and updated `tests/check.sh` invariants for `v0.5.2`, `missing_0x40` wake guard, `none_already_dash`, `core/cpvn_ytm_ipc.h` immutability, zero `tel://`/`INTENT_CALL`, and zero `valueForKey`.
+
 ## [0.5.1] - 2026-12-28
 
 ### Fixed

@@ -21,7 +21,7 @@
 #define M_PI 3.14159265358979323846
 #endif
 
-#define CPVN_VERSION "0.5.1"
+#define CPVN_VERSION "0.5.2"
 #define CPVN_CARPLAY_BTN_STEERING 5
 #define CPVN_CARPLAY_BTN_LONGPRESS 6
 
@@ -4554,7 +4554,11 @@ static uint64_t cpvn_execute_go_dashboard(uint64_t seq, const char *sourceTag) {
                                    BOOL hasOnDash2 = cpvn_query_bool_getter(h2, @"_onDashboardPage", &onDash2)
                                                   || cpvn_query_bool_getter(h2, @"isShowingDashboard", &onDash2)
                                                   || cpvn_query_bool_getter(d2, @"isShowingDashboard", &onDash2);
-                                   if ((hasP2 && p2 > 0) || (hasOnDash2 && !onDash2)) {
+                                   BOOL alreadyOnDash2 = (hasOnDash2 && onDash2) || (hasP2 && p2 == 100);
+                                   if (alreadyOnDash2) {
+                                       cpvn_log([NSString stringWithFormat:@"CARPLAY_GODASH_FOLLOWUP seq=%llu page=%ld onDash=%d switched=none_already_dash",
+                                                 (unsigned long long)seq, (long)p2, hasOnDash2 ? (onDash2 ? 1 : 0) : -1]);
+                                   } else if ((hasP2 && p2 > 0) || (hasOnDash2 && !onDash2)) {
                                        id tgts2[3] = { h2, r2, d2 };
                                        NSString *switched = nil;
                                        for (int i = 0; i < 3 && !switched; i++) {
@@ -5686,7 +5690,9 @@ static void cpvn_ytm_handle_openurl_notify_attempt(NSUInteger attempt) {
     gYTMLastAckDetail = detailFlags;
     cpvn_ytm_post_ack(seq, status, methodCode, detailFlags);
 
-    double verifyDelaySec = 1.8;
+    double verifyDelaySec = 2.5;
+    double loadingGraceSec = 1.5;
+    double verify2DelaySec = 2.0;
     cpvn_ytm_log([NSString stringWithFormat:@"YTM_OPENURL seq=%u vid=%@ flags=0x%02x prefer_ytm=%d primary_method=%u verify_delay=%.1f attempt=%lu state=%@ before_title=\"%@\" before_artist=\"%@\" before_rate=%.2f ok=%d status=%u method=%u detail=0x%08x",
                   seq, videoId, flags, preferYTM ? 1 : 0, primaryMethod, verifyDelaySec, (unsigned long)attempt,
                   cpvn_ytm_app_state_name(appState),
@@ -5694,10 +5700,67 @@ static void cpvn_ytm_handle_openurl_notify_attempt(NSUInteger attempt) {
                   ok ? 1 : 0, status, methodCode, detailFlags]);
 
     NSString *savedBeforeTitle = [beforeTitle copy];
+    void (^retryPlainAndVerify2)(void) = ^{
+        if (gYTMLastHandledSeq != seq) {
+            cpvn_ytm_log([NSString stringWithFormat:@"YTM_VERIFY_SUPERSEDED seq=%u latest=%u stage=retry", seq, gYTMLastHandledSeq]);
+            return;
+        }
+        id ctrl = gYTMCarPlayContentController;
+        SEL playSel = NSSelectorFromString(@"playMediaItemID:withCompletion:");
+        BOOL playAvail = (ctrl != nil && [ctrl respondsToSelector:playSel]);
+        cpvn_ytm_log([NSString stringWithFormat:@"YTM_VERIFY_UNCHANGED seq=%u vid=%@ play_media_avail=%d",
+                      seq, videoId, playAvail ? 1 : 0]);
+
+        UIApplication *curApp = [UIApplication sharedApplication];
+        id curDelegate = curApp ? curApp.delegate : nil;
+        BOOL retryThrew = NO;
+        NSURL *retryURL = [NSURL URLWithString:plainYTMUrlStr];
+        BOOL retryOk = cpvn_ytm_invoke_delegate_openurl(curApp, curDelegate, retryURL, &retryThrew);
+        cpvn_ytm_log([NSString stringWithFormat:@"YTM_RETRY_PLAIN seq=%u vid=%@ ok=%d threw=%d verify2_delay=%.1f",
+                      seq, videoId, retryOk ? 1 : 0, retryThrew ? 1 : 0, verify2DelaySec]);
+        if (!retryOk && playAvail) {
+            cpvn_ytm_try_play_media_item_id(videoId, seq, @"retry_plain_no");
+        }
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(verify2DelaySec * (double)NSEC_PER_SEC)),
+                       dispatch_get_main_queue(),
+                       ^{
+                           @autoreleasepool {
+                               if (gYTMLastHandledSeq != seq) {
+                                   cpvn_ytm_log([NSString stringWithFormat:@"YTM_VERIFY_SUPERSEDED seq=%u latest=%u stage=verify2", seq, gYTMLastHandledSeq]);
+                                   return;
+                               }
+                               BOOL p2 = NO;
+                               NSString *t2 = @"";
+                               NSString *a2 = @"";
+                               double r2 = 0.0;
+                               cpvn_ytm_snapshot_now_playing(&p2, &t2, &a2, &r2);
+                               BOOL ch2 = NO;
+                               if (savedBeforeTitle.length > 0) {
+                                   ch2 = (t2.length > 0 && ![t2 isEqualToString:savedBeforeTitle]);
+                               } else {
+                                   ch2 = (t2.length > 0 || r2 > 0.5);
+                               }
+                               cpvn_ytm_log([NSString stringWithFormat:@"YTM_VERIFY2 seq=%u vid=%@ title=\"%@\" rate=%.2f changed=%d",
+                                             seq, videoId, t2, r2, ch2 ? 1 : 0]);
+                               if (r2 < 0.1 && forcePlay) {
+                                   BOOL mrOk2 = cpvn_ytm_send_mr_play();
+                                   cpvn_ytm_log([NSString stringWithFormat:@"YTM_FORCE_PLAY2 seq=%u vid=%@ ok=%d", seq, videoId, mrOk2 ? 1 : 0]);
+                               }
+                               if (!ch2 && playAvail) {
+                                   cpvn_ytm_try_play_media_item_id(videoId, seq, @"verify2_unchanged");
+                               }
+                           }
+                       });
+    };
+
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(verifyDelaySec * NSEC_PER_SEC)),
                    dispatch_get_main_queue(),
                    ^{
                        @autoreleasepool {
+                           if (gYTMLastHandledSeq != seq) {
+                               cpvn_ytm_log([NSString stringWithFormat:@"YTM_VERIFY_SUPERSEDED seq=%u latest=%u stage=verify1", seq, gYTMLastHandledSeq]);
+                               return;
+                           }
                            BOOL afterPresent = NO;
                            NSString *afterTitle = @"";
                            NSString *afterArtist = @"";
@@ -5705,15 +5768,16 @@ static void cpvn_ytm_handle_openurl_notify_attempt(NSUInteger attempt) {
                            cpvn_ytm_snapshot_now_playing(&afterPresent, &afterTitle, &afterArtist, &afterRate);
 
                            /* Never treat mere before_rate 0->1 resume of the SAME before_title as changed=1 */
-                           BOOL titleChanged = NO;
-                           if (savedBeforeTitle.length > 0) {
-                               titleChanged = (afterTitle.length > 0 && ![afterTitle isEqualToString:savedBeforeTitle]);
-                           } else {
-                               titleChanged = (afterTitle.length > 0 || afterRate > 0.5);
-                           }
-                           cpvn_ytm_log([NSString stringWithFormat:@"YTM_VERIFY seq=%u vid=%@ before_title=\"%@\" after_title=\"%@\" before_rate=%.2f after_rate=%.2f changed=%d np=%d",
+                           BOOL titleChanged = (savedBeforeTitle.length > 0)
+                               ? (afterTitle.length > 0 && ![afterTitle isEqualToString:savedBeforeTitle])
+                               : (afterTitle.length > 0);
+                           BOOL loadingTransition = (!titleChanged) && (
+                               (savedBeforeTitle.length == 0 && afterTitle.length == 0 && afterRate > 0.5) ||
+                               (beforeRate < 0.1 && afterRate > 0.5)
+                           );
+                           cpvn_ytm_log([NSString stringWithFormat:@"YTM_VERIFY seq=%u vid=%@ before_title=\"%@\" after_title=\"%@\" before_rate=%.2f after_rate=%.2f changed=%d loading=%d np=%d",
                                          seq, videoId, savedBeforeTitle, afterTitle, beforeRate, afterRate,
-                                         titleChanged ? 1 : 0, afterPresent ? 1 : 0]);
+                                         titleChanged ? 1 : 0, loadingTransition ? 1 : 0, afterPresent ? 1 : 0]);
 
                            if (titleChanged) {
                                if (afterRate < 0.1 && forcePlay) {
@@ -5723,48 +5787,42 @@ static void cpvn_ytm_handle_openurl_notify_attempt(NSUInteger attempt) {
                                return;
                            }
 
-                           id ctrl = gYTMCarPlayContentController;
-                           SEL playSel = NSSelectorFromString(@"playMediaItemID:withCompletion:");
-                           BOOL playAvail = (ctrl != nil && [ctrl respondsToSelector:playSel]);
-                           cpvn_ytm_log([NSString stringWithFormat:@"YTM_VERIFY_UNCHANGED seq=%u vid=%@ play_media_avail=%d",
-                                         seq, videoId, playAvail ? 1 : 0]);
-
-                           UIApplication *curApp = [UIApplication sharedApplication];
-                           id curDelegate = curApp ? curApp.delegate : nil;
-                           BOOL retryThrew = NO;
-                           NSURL *retryURL = [NSURL URLWithString:plainYTMUrlStr];
-                           BOOL retryOk = cpvn_ytm_invoke_delegate_openurl(curApp, curDelegate, retryURL, &retryThrew);
-                           cpvn_ytm_log([NSString stringWithFormat:@"YTM_RETRY_PLAIN seq=%u vid=%@ ok=%d threw=%d",
-                                         seq, videoId, retryOk ? 1 : 0, retryThrew ? 1 : 0]);
-                           if (!retryOk && playAvail) {
-                               cpvn_ytm_try_play_media_item_id(videoId, seq, @"retry_plain_no");
+                           if (loadingTransition) {
+                               /* Playback started/resumed (rate 0->1 or empty title loading); wait once more before re-opening URL */
+                               cpvn_ytm_log([NSString stringWithFormat:@"YTM_VERIFY_LOADING seq=%u vid=%@ before_len=%lu after_len=%lu after_rate=%.2f grace=%.1f",
+                                             seq, videoId, (unsigned long)savedBeforeTitle.length, (unsigned long)afterTitle.length, afterRate, loadingGraceSec]);
+                               dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(loadingGraceSec * (double)NSEC_PER_SEC)),
+                                              dispatch_get_main_queue(),
+                                              ^{
+                                                  @autoreleasepool {
+                                                      if (gYTMLastHandledSeq != seq) {
+                                                          cpvn_ytm_log([NSString stringWithFormat:@"YTM_VERIFY_SUPERSEDED seq=%u latest=%u stage=grace", seq, gYTMLastHandledSeq]);
+                                                          return;
+                                                      }
+                                                      BOOL gp = NO;
+                                                      NSString *gt = @"";
+                                                      NSString *ga = @"";
+                                                      double gr = 0.0;
+                                                      cpvn_ytm_snapshot_now_playing(&gp, &gt, &ga, &gr);
+                                                      BOOL gChanged = (savedBeforeTitle.length > 0)
+                                                          ? (gt.length > 0 && ![gt isEqualToString:savedBeforeTitle])
+                                                          : (gt.length > 0);
+                                                      cpvn_ytm_log([NSString stringWithFormat:@"YTM_VERIFY_GRACE seq=%u vid=%@ title=\"%@\" rate=%.2f changed=%d np=%d",
+                                                                    seq, videoId, gt, gr, gChanged ? 1 : 0, gp ? 1 : 0]);
+                                                      if (gChanged) {
+                                                          if (gr < 0.1 && forcePlay) {
+                                                              BOOL mrOkG = cpvn_ytm_send_mr_play();
+                                                              cpvn_ytm_log([NSString stringWithFormat:@"YTM_FORCE_PLAY seq=%u vid=%@ ok=%d", seq, videoId, mrOkG ? 1 : 0]);
+                                                          }
+                                                          return;
+                                                      }
+                                                      retryPlainAndVerify2();
+                                                  }
+                                              });
+                               return;
                            }
-                           dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * (double)NSEC_PER_SEC)),
-                                          dispatch_get_main_queue(),
-                                          ^{
-                                              @autoreleasepool {
-                                                  BOOL p2 = NO;
-                                                  NSString *t2 = @"";
-                                                  NSString *a2 = @"";
-                                                  double r2 = 0.0;
-                                                  cpvn_ytm_snapshot_now_playing(&p2, &t2, &a2, &r2);
-                                                  BOOL ch2 = NO;
-                                                  if (savedBeforeTitle.length > 0) {
-                                                      ch2 = (t2.length > 0 && ![t2 isEqualToString:savedBeforeTitle]);
-                                                  } else {
-                                                      ch2 = (t2.length > 0 || r2 > 0.5);
-                                                  }
-                                                  cpvn_ytm_log([NSString stringWithFormat:@"YTM_VERIFY2 seq=%u vid=%@ title=\"%@\" rate=%.2f changed=%d",
-                                                                seq, videoId, t2, r2, ch2 ? 1 : 0]);
-                                                  if (r2 < 0.1 && forcePlay) {
-                                                      BOOL mrOk2 = cpvn_ytm_send_mr_play();
-                                                      cpvn_ytm_log([NSString stringWithFormat:@"YTM_FORCE_PLAY2 seq=%u vid=%@ ok=%d", seq, videoId, mrOk2 ? 1 : 0]);
-                                                  }
-                                                  if (!ch2 && playAvail) {
-                                                      cpvn_ytm_try_play_media_item_id(videoId, seq, @"verify2_unchanged");
-                                                  }
-                                              }
-                                          });
+
+                           retryPlainAndVerify2();
                        }
                    });
 }
