@@ -14,9 +14,14 @@
 #import <stdlib.h>
 #import <string.h>
 
+#include <math.h>
 #include "../core/cpvn_ytm_ipc.h"
 
-#define CPVN_VERSION "0.4.2"
+#ifndef M_PI
+#define M_PI 3.14159265358979323846
+#endif
+
+#define CPVN_VERSION "0.5.0"
 #define CPVN_CARPLAY_BTN_STEERING 5
 #define CPVN_CARPLAY_BTN_LONGPRESS 6
 
@@ -31,14 +36,20 @@
 #define CPVN_CARPLAY_FOCUS_PATH "/var/jb/tmp/carplay-vn-voice-carplay-focus.txt"
 #define CPVN_CARPLAY_OPENAPP_PATH "/var/jb/tmp/carplay-vn-voice-carplay-openapp.txt"
 #define CPVN_CARPLAY_GOHOME_PATH "/var/jb/tmp/carplay-vn-voice-carplay-gohome.txt"
+#define CPVN_CARPLAY_GODASHBOARD_PATH "/var/jb/tmp/carplay-vn-voice-carplay-godashboard.txt"
 #define CPVN_CARPLAY_APPS_DUMP_PATH "/var/jb/tmp/carplay-vn-voice-carplay-apps.json"
+#define CPVN_BUBBLE_POS_PREFS_PATH "/var/jb/var/mobile/Library/Preferences/com.hoan.carplayvnvoice.bubble.json"
+#define CPVN_BUBBLE_POS_TMP_PATH "/var/jb/tmp/carplay-vn-voice-bubble.json"
 #define CPVN_OPENURL_MAX_BYTES 2048u
 #define CPVN_HUD_MAX_BYTES 4096u
 #define CPVN_FOCUS_MAX_BYTES 512u
 #define CPVN_OPENAPP_MAX_BYTES 512u
 #define CPVN_GOHOME_MAX_BYTES 128u
+#define CPVN_GODASHBOARD_MAX_BYTES 128u
+#define CPVN_BUBBLE_POS_MAX_BYTES 256u
 
 #define CPVN_NOTIFY_TRIGGER "com.hoan.carplayvnvoice.trigger"
+#define CPVN_NOTIFY_CANCEL "com.hoan.carplayvnvoice.cancel"
 #define CPVN_NOTIFY_TRIGGER_TS "com.hoan.carplayvnvoice.trigger.ts"
 #define CPVN_NOTIFY_CARPLAY_INIT_TS "com.hoan.carplayvnvoice.carplay_init_ts"
 #define CPVN_NOTIFY_OPENURL "com.hoan.carplayvnvoice.openurl"
@@ -51,6 +62,8 @@
 #define CPVN_NOTIFY_CARPLAY_OPENAPP_ACK "com.hoan.carplayvnvoice.carplay_openapp.ack"
 #define CPVN_NOTIFY_CARPLAY_GOHOME "com.hoan.carplayvnvoice.carplay_gohome"
 #define CPVN_NOTIFY_CARPLAY_GOHOME_ACK "com.hoan.carplayvnvoice.carplay_gohome.ack"
+#define CPVN_NOTIFY_CARPLAY_GODASHBOARD "com.hoan.carplayvnvoice.carplay_godashboard"
+#define CPVN_NOTIFY_CARPLAY_GODASHBOARD_ACK "com.hoan.carplayvnvoice.carplay_godashboard.ack"
 #define CPVN_NOTIFY_CARPLAY_DUMP "com.hoan.carplayvnvoice.carplay_dump"
 #define CPVN_NOTIFY_CARPLAY_DUMP_ACK "com.hoan.carplayvnvoice.carplay_dump.ack"
 
@@ -63,6 +76,7 @@ typedef struct {
     double debounceSec;
     double carPlayStartupGraceSec;
     BOOL hudEnabled;
+    BOOL floatingBubbleEnabled;
     char ytmRouteMode[24];
     char ytmCarBridgeBundleID[128];
     char carBridgePortalBundleID[128];
@@ -88,6 +102,8 @@ static int gCarPlayOpenAppNotifyToken = NOTIFY_TOKEN_INVALID;
 static int gCarPlayOpenAppAckToken = NOTIFY_TOKEN_INVALID;
 static int gCarPlayGoHomeNotifyToken = NOTIFY_TOKEN_INVALID;
 static int gCarPlayGoHomeAckToken = NOTIFY_TOKEN_INVALID;
+static int gCarPlayGoDashboardNotifyToken = NOTIFY_TOKEN_INVALID;
+static int gCarPlayGoDashboardAckToken = NOTIFY_TOKEN_INVALID;
 static int gCarPlayDumpNotifyToken = NOTIFY_TOKEN_INVALID;
 static int gCarPlayDumpAckToken = NOTIFY_TOKEN_INVALID;
 static int gTriggerTsToken = NOTIFY_TOKEN_INVALID;
@@ -106,6 +122,7 @@ static cpvn_prefs_t gCachedPrefs = {
     .debounceSec = 1.5,
     .carPlayStartupGraceSec = 5.0,
     .hudEnabled = YES,
+    .floatingBubbleEnabled = YES,
     .ytmRouteMode = "carbridge",
     .ytmCarBridgeBundleID = "",
     .carBridgePortalBundleID = "",
@@ -190,6 +207,7 @@ static cpvn_prefs_t cpvn_default_prefs(void) {
     p.debounceSec = 1.5;
     p.carPlayStartupGraceSec = 5.0;
     p.hudEnabled = YES;
+    p.floatingBubbleEnabled = YES;
     strlcpy(p.ytmRouteMode, "carbridge", sizeof(p.ytmRouteMode));
     p.ytmCarBridgeBundleID[0] = '\0';
     p.carBridgePortalBundleID[0] = '\0';
@@ -256,6 +274,10 @@ static cpvn_prefs_t cpvn_load_prefs(void) {
             id vHud = dict[@"hud_enabled"];
             if ([vHud respondsToSelector:@selector(boolValue)]) {
                 p.hudEnabled = [vHud boolValue];
+            }
+            id vBubble = dict[@"floating_bubble_enabled"];
+            if ([vBubble respondsToSelector:@selector(boolValue)]) {
+                p.floatingBubbleEnabled = [vBubble boolValue];
             }
             id vRoute = dict[@"ytm_route_mode"];
             if ([vRoute isKindOfClass:[NSString class]]) {
@@ -2458,6 +2480,902 @@ static NSString *cpvn_hud_symbol_name(NSString *phase) {
 
 @end
 
+static uint64_t cpvn_execute_go_dashboard(uint64_t seq, const char *sourceTag);
+
+/* ---- CarPlay Aero Mic Glass Floating Bubble (v0.5.0, Option 2) ---- */
+static const CGFloat kCPVNBubbleSize = 50.0;
+static const CGFloat kCPVNBubbleMarginX = 6.0;
+static const CGFloat kCPVNBubbleMarginY = 10.0;
+static const CGFloat kCPVNBubbleDefaultYFrac = 0.40;
+static const CGFloat kCPVNBubbleIdleAlpha = 0.50;
+static const NSTimeInterval kCPVNBubbleIdleDimDelaySec = 4.0;
+static const NSTimeInterval kCPVNBubbleLongPressSec = 0.65;
+
+static UIColor *cpvn_kodo_soul_red(void) {
+    return [UIColor colorWithRed:217.0/255.0 green:30.0/255.0 blue:54.0/255.0 alpha:1.0];
+}
+
+static CGRect cpvn_safe_usable_rect(CGRect bounds, id dashboard) {
+    UIEdgeInsets insets = cpvn_dashboard_status_bar_insets(dashboard);
+    if (insets.left < 0.0 || insets.left > bounds.size.width * 0.4) insets.left = 0.0;
+    if (insets.right < 0.0 || insets.right > bounds.size.width * 0.4) insets.right = 0.0;
+    if (insets.top < 0.0 || insets.top > bounds.size.height * 0.4) insets.top = 0.0;
+    if (insets.bottom < 0.0 || insets.bottom > bounds.size.height * 0.4) insets.bottom = 0.0;
+    CGRect usable = UIEdgeInsetsInsetRect(bounds, insets);
+    if (usable.size.width < 160.0 || usable.size.height < 100.0) {
+        return bounds;
+    }
+    return usable;
+}
+
+static BOOL cpvn_bubble_write_pos_file(const char *dstPath, NSData *json) {
+    if (!dstPath || !json || json.length == 0) {
+        return NO;
+    }
+    char tmpPath[256];
+    int n = snprintf(tmpPath, sizeof(tmpPath), "%s.%d.tmp", dstPath, (int)getpid());
+    if (n <= 0 || (size_t)n >= sizeof(tmpPath)) {
+        return NO;
+    }
+    int fd = open(tmpPath, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0644);
+    if (fd < 0) {
+        return NO;
+    }
+    ssize_t written = write(fd, json.bytes, json.length);
+    close(fd);
+    if (written != (ssize_t)json.length) {
+        (void)unlink(tmpPath);
+        return NO;
+    }
+    (void)chmod(tmpPath, 0644);
+    if (rename(tmpPath, dstPath) != 0) {
+        (void)unlink(tmpPath);
+        return NO;
+    }
+    return YES;
+}
+
+static BOOL cpvn_bubble_save_pos(BOOL isRightEdge, CGFloat yFrac) {
+    if (!isfinite(yFrac)) yFrac = kCPVNBubbleDefaultYFrac;
+    if (yFrac < 0.0) yFrac = 0.0;
+    if (yFrac > 1.0) yFrac = 1.0;
+    NSDictionary *dict = @{
+        @"edge": isRightEdge ? @"right" : @"left",
+        @"y_frac": @((double)yFrac)
+    };
+    NSData *json = [NSJSONSerialization dataWithJSONObject:dict options:0 error:nil];
+    if (!json || json.length == 0 || json.length > CPVN_BUBBLE_POS_MAX_BYTES) {
+        return NO;
+    }
+    if (cpvn_bubble_write_pos_file(CPVN_BUBBLE_POS_PREFS_PATH, json)) {
+        return YES;
+    }
+    return cpvn_bubble_write_pos_file(CPVN_BUBBLE_POS_TMP_PATH, json);
+}
+
+static void cpvn_bubble_load_pos(BOOL *outRightEdge, CGFloat *outYFrac) {
+    BOOL isRight = YES;
+    CGFloat yFrac = kCPVNBubbleDefaultYFrac;
+    const char *candidates[2] = { CPVN_BUBBLE_POS_PREFS_PATH, CPVN_BUBBLE_POS_TMP_PATH };
+    for (int i = 0; i < 2; i++) {
+        int fd = open(candidates[i], O_RDONLY | O_NOFOLLOW);
+        if (fd < 0) {
+            continue;
+        }
+        struct stat st;
+        if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0 || (uint64_t)st.st_size > CPVN_BUBBLE_POS_MAX_BYTES) {
+            close(fd);
+            continue;
+        }
+        char buf[CPVN_BUBBLE_POS_MAX_BYTES + 1];
+        size_t total = 0;
+        while (total < CPVN_BUBBLE_POS_MAX_BYTES) {
+            ssize_t r = read(fd, buf + total, CPVN_BUBBLE_POS_MAX_BYTES - total);
+            if (r <= 0) break;
+            total += (size_t)r;
+        }
+        close(fd);
+        if (total == 0) {
+            continue;
+        }
+        NSData *data = [NSData dataWithBytes:buf length:total];
+        id obj = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+        if ([obj isKindOfClass:[NSDictionary class]]) {
+            NSDictionary *dict = (NSDictionary *)obj;
+            id edgeObj = dict[@"edge"];
+            if ([edgeObj isKindOfClass:[NSString class]]) {
+                NSString *edgeStr = [(NSString *)edgeObj lowercaseString];
+                if ([edgeStr isEqualToString:@"left"]) {
+                    isRight = NO;
+                } else if ([edgeStr isEqualToString:@"right"]) {
+                    isRight = YES;
+                }
+            }
+            id yObj = dict[@"y_frac"];
+            if ([yObj respondsToSelector:@selector(doubleValue)]) {
+                double v = [yObj doubleValue];
+                if (isfinite(v)) {
+                    if (v < 0.0) v = 0.0;
+                    if (v > 1.0) v = 1.0;
+                    yFrac = (CGFloat)v;
+                }
+            }
+            break;
+        }
+    }
+    if (outRightEdge) *outRightEdge = isRight;
+    if (outYFrac) *outYFrac = yFrac;
+}
+
+@interface CPVNBubbleWindow : UIWindow
+@property (nonatomic, weak, nullable) UIView *bubbleView;
+@end
+
+@implementation CPVNBubbleWindow
+- (BOOL)_canBecomeKeyWindow {
+    return NO;
+}
+- (BOOL)canBecomeFocused {
+    return NO;
+}
+- (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
+    if (self.hidden || !self.bubbleView || self.bubbleView.hidden || self.bubbleView.alpha < 0.05) {
+        return nil;
+    }
+    CGPoint localPt = [self convertPoint:point toView:self.bubbleView];
+    if ([self.bubbleView pointInside:localPt withEvent:event]) {
+        return self.bubbleView;
+    }
+    return nil;
+}
+@end
+
+@interface CPVNBubbleController : NSObject
+@property (nonatomic, strong, nullable) CPVNBubbleWindow *window;
+@property (nonatomic, weak, nullable) UIWindowScene *attachedScene;
+@property (nonatomic, strong, nullable) UIView *bubbleView;
+@property (nonatomic, strong, nullable) UIVisualEffectView *blurView;
+@property (nonatomic, strong, nullable) CAShapeLayer *rimLayer;
+@property (nonatomic, strong, nullable) CAGradientLayer *glowRingLayer;
+@property (nonatomic, strong, nullable) UIView *spinnerHostView;
+@property (nonatomic, strong, nullable) CAShapeLayer *spinnerAmberLayer;
+@property (nonatomic, strong, nullable) CAShapeLayer *spinnerSilverLayer;
+@property (nonatomic, strong, nullable) NSArray<CAShapeLayer *> *waveArcLayers;
+@property (nonatomic, strong, nullable) UIImageView *micImageView;
+@property (nonatomic, strong, nullable) CAShapeLayer *micFallbackLayer;
+@property (nonatomic, strong, nullable) UIView *statusDotView;
+@property (nonatomic, assign) BOOL posLoaded;
+@property (nonatomic, assign) BOOL isRightEdge;
+@property (nonatomic, assign) CGFloat yFrac;
+@property (nonatomic, assign) CGPoint dragStartCenter;
+@property (nonatomic, assign) BOOL isDragging;
+@property (nonatomic, assign) uint64_t lastHudSeq;
+@property (nonatomic, assign) uint64_t stateGen;
+@property (nonatomic, copy) NSString *phase;
+@property (nonatomic, assign) double listeningEnteredSec;
+@property (nonatomic, assign) BOOL observersRegistered;
++ (instancetype)shared;
+- (void)stopSpinnerAnimation;
+- (void)applySavedPositionAnimated:(BOOL)animated dashboard:(nullable id)dashboard;
+- (void)ensureVisibleIfEnabled;
+- (void)applyHudPayload:(NSDictionary *)payload;
+- (void)registerSceneObservers;
+@end
+
+@implementation CPVNBubbleController
+
++ (instancetype)shared {
+    static CPVNBubbleController *inst = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        inst = [[CPVNBubbleController alloc] init];
+    });
+    return inst;
+}
+
+- (instancetype)init {
+    self = [super init];
+    if (self) {
+        _phase = @"idle";
+        _isRightEdge = YES;
+        _yFrac = kCPVNBubbleDefaultYFrac;
+        _listeningEnteredSec = 0.0;
+    }
+    return self;
+}
+
+- (void)teardownWindow {
+    [self stopSpinnerAnimation];
+    if (self.window) {
+        self.window.hidden = YES;
+        self.window.bubbleView = nil;
+        self.window.rootViewController = nil;
+        self.window = nil;
+    }
+    self.attachedScene = nil;
+    self.bubbleView = nil;
+    self.blurView = nil;
+    self.rimLayer = nil;
+    self.glowRingLayer = nil;
+    self.spinnerHostView = nil;
+    self.spinnerAmberLayer = nil;
+    self.spinnerSilverLayer = nil;
+    self.waveArcLayers = nil;
+    self.micImageView = nil;
+    self.micFallbackLayer = nil;
+    self.statusDotView = nil;
+}
+
+- (void)buildFallbackMicLayerInView:(UIView *)host {
+    CAShapeLayer *layer = [CAShapeLayer layer];
+    UIBezierPath *p = [UIBezierPath bezierPathWithRoundedRect:CGRectMake(21.5, 13.0, 7.0, 12.0) cornerRadius:3.5];
+    [p moveToPoint:CGPointMake(17.5, 22.0)];
+    [p addArcWithCenter:CGPointMake(25.0, 22.0) radius:7.5 startAngle:(CGFloat)M_PI endAngle:0.0 clockwise:NO];
+    [p moveToPoint:CGPointMake(25.0, 29.5)];
+    [p addLineToPoint:CGPointMake(25.0, 33.5)];
+    [p moveToPoint:CGPointMake(20.5, 33.5)];
+    [p addLineToPoint:CGPointMake(29.5, 33.5)];
+    layer.path = p.CGPath;
+    layer.fillColor = [UIColor whiteColor].CGColor;
+    layer.strokeColor = [UIColor whiteColor].CGColor;
+    layer.lineWidth = 1.8;
+    layer.lineCap = kCALineCapRound;
+    layer.hidden = YES;
+    [host.layer addSublayer:layer];
+    self.micFallbackLayer = layer;
+}
+
+- (CAShapeLayer *)makeWaveArcWithRadius:(CGFloat)radius
+                             startAngle:(CGFloat)startAngle
+                               endAngle:(CGFloat)endAngle
+                                  color:(UIColor *)color
+                              lineWidth:(CGFloat)lineWidth {
+    CAShapeLayer *arc = [CAShapeLayer layer];
+    UIBezierPath *path = [UIBezierPath bezierPathWithArcCenter:CGPointMake(kCPVNBubbleSize * 0.5, kCPVNBubbleSize * 0.5 - 1.5)
+                                                        radius:radius
+                                                    startAngle:startAngle
+                                                      endAngle:endAngle
+                                                     clockwise:YES];
+    arc.path = path.CGPath;
+    arc.fillColor = [UIColor clearColor].CGColor;
+    arc.strokeColor = color.CGColor;
+    arc.lineWidth = lineWidth;
+    arc.lineCap = kCALineCapRound;
+    arc.opacity = 0.0f;
+    return arc;
+}
+
+- (BOOL)ensureWindowForDashboard:(id)dashboard {
+    UIWindowScene *scene = cpvn_carplay_window_scene(dashboard);
+    if (!scene) {
+        return NO;
+    }
+    if (self.window && self.attachedScene != scene) {
+        cpvn_log(@"BUBBLE scene changed; rebuilding window");
+        [self teardownWindow];
+    }
+    CGFloat targetLevel = cpvn_compute_hud_window_level(dashboard, NULL, NULL);
+    if (!self.window) {
+        CGRect bounds = scene.coordinateSpace.bounds;
+        if (CGRectIsEmpty(bounds) && scene.screen) {
+            bounds = scene.screen.bounds;
+        }
+        if (CGRectIsEmpty(bounds)) {
+            return NO;
+        }
+        if (!self.posLoaded) {
+            BOOL right = YES;
+            CGFloat yf = kCPVNBubbleDefaultYFrac;
+            cpvn_bubble_load_pos(&right, &yf);
+            self.isRightEdge = right;
+            self.yFrac = yf;
+            self.posLoaded = YES;
+        }
+
+        CPVNBubbleWindow *win = [[CPVNBubbleWindow alloc] initWithWindowScene:scene];
+        win.frame = bounds;
+        win.backgroundColor = [UIColor clearColor];
+        win.opaque = NO;
+        win.userInteractionEnabled = YES;
+        win.windowLevel = targetLevel;
+        win.hidden = YES;
+
+        UIViewController *vc = [[UIViewController alloc] init];
+        vc.view.backgroundColor = [UIColor clearColor];
+        vc.view.userInteractionEnabled = YES;
+        win.rootViewController = vc;
+
+        /* Aero Mic Glass (50x50 pt circular smoked Apple glass bubble) */
+        UIView *bubble = [[UIView alloc] initWithFrame:CGRectMake(0.0, 0.0, kCPVNBubbleSize, kCPVNBubbleSize)];
+        bubble.backgroundColor = [UIColor clearColor];
+        bubble.userInteractionEnabled = YES;
+        bubble.exclusiveTouch = YES;
+        bubble.alpha = kCPVNBubbleIdleAlpha;
+        bubble.layer.shadowColor = [UIColor blackColor].CGColor;
+        bubble.layer.shadowOpacity = 0.45f;
+        bubble.layer.shadowRadius = 8.0;
+        bubble.layer.shadowOffset = CGSizeMake(0.0, 3.0);
+        bubble.layer.shadowPath = [UIBezierPath bezierPathWithOvalInRect:bubble.bounds].CGPath;
+
+        UIBlurEffect *blur = [UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemChromeMaterialDark];
+        UIVisualEffectView *blurView = [[UIVisualEffectView alloc] initWithEffect:blur];
+        blurView.frame = bubble.bounds;
+        blurView.layer.cornerRadius = kCPVNBubbleSize * 0.5;
+        blurView.clipsToBounds = YES;
+        blurView.userInteractionEnabled = NO;
+        [bubble addSubview:blurView];
+
+        /* Smoked dark tint + subtle top specular glass highlight */
+        UIView *tintView = [[UIView alloc] initWithFrame:bubble.bounds];
+        tintView.backgroundColor = [UIColor colorWithRed:15.0/255.0 green:19.0/255.0 blue:27.0/255.0 alpha:0.40];
+        tintView.userInteractionEnabled = NO;
+        [blurView.contentView addSubview:tintView];
+
+        CAGradientLayer *sheen = [CAGradientLayer layer];
+        sheen.frame = CGRectMake(0.0, 0.0, kCPVNBubbleSize, kCPVNBubbleSize * 0.55);
+        sheen.colors = @[
+            (id)[UIColor colorWithWhite:1.0 alpha:0.20].CGColor,
+            (id)[UIColor colorWithWhite:1.0 alpha:0.0].CGColor
+        ];
+        sheen.startPoint = CGPointMake(0.5, 0.0);
+        sheen.endPoint = CGPointMake(0.5, 1.0);
+        [tintView.layer addSublayer:sheen];
+
+        /* Outer translucent silver frosted ring */
+        UIBezierPath *ringPath = [UIBezierPath bezierPathWithArcCenter:CGPointMake(kCPVNBubbleSize * 0.5, kCPVNBubbleSize * 0.5)
+                                                                radius:(kCPVNBubbleSize * 0.5) - 1.25
+                                                            startAngle:0.0
+                                                              endAngle:(CGFloat)(2.0 * M_PI)
+                                                             clockwise:YES];
+        CAShapeLayer *rim = [CAShapeLayer layer];
+        rim.frame = bubble.bounds;
+        rim.path = ringPath.CGPath;
+        rim.fillColor = [UIColor clearColor].CGColor;
+        rim.strokeColor = [UIColor colorWithRed:218.0/255.0 green:226.0/255.0 blue:236.0/255.0 alpha:0.52].CGColor;
+        rim.lineWidth = 1.5;
+        [bubble.layer addSublayer:rim];
+
+        /* Listening dual-color glow ring: Cyan (#00D4FF) -> Soul Red (#D91E36) */
+        CAGradientLayer *glowRing = [CAGradientLayer layer];
+        glowRing.frame = bubble.bounds;
+        glowRing.colors = @[
+            (id)[UIColor colorWithRed:0.0/255.0 green:212.0/255.0 blue:255.0/255.0 alpha:1.0].CGColor,
+            (id)[UIColor colorWithRed:110.0/255.0 green:125.0/255.0 blue:185.0/255.0 alpha:0.95].CGColor,
+            (id)cpvn_kodo_soul_red().CGColor
+        ];
+        glowRing.startPoint = CGPointMake(0.0, 0.35);
+        glowRing.endPoint = CGPointMake(1.0, 0.65);
+        CAShapeLayer *glowMask = [CAShapeLayer layer];
+        glowMask.frame = bubble.bounds;
+        glowMask.path = ringPath.CGPath;
+        glowMask.fillColor = [UIColor clearColor].CGColor;
+        glowMask.strokeColor = [UIColor whiteColor].CGColor;
+        glowMask.lineWidth = 2.4;
+        glowRing.mask = glowMask;
+        glowRing.opacity = 0.0f;
+        [bubble.layer addSublayer:glowRing];
+
+        /* Processing rotating amber + silver arc ring */
+        UIView *spinnerHost = [[UIView alloc] initWithFrame:bubble.bounds];
+        spinnerHost.userInteractionEnabled = NO;
+        spinnerHost.alpha = 0.0;
+        CAShapeLayer *amberArc = [CAShapeLayer layer];
+        amberArc.frame = bubble.bounds;
+        amberArc.path = ringPath.CGPath;
+        amberArc.fillColor = [UIColor clearColor].CGColor;
+        amberArc.strokeColor = cpvn_hud_accent_color(@"processing").CGColor;
+        amberArc.lineWidth = 2.3;
+        amberArc.lineCap = kCALineCapRound;
+        amberArc.strokeStart = 0.0;
+        amberArc.strokeEnd = 0.34;
+        [spinnerHost.layer addSublayer:amberArc];
+
+        CAShapeLayer *silverArc = [CAShapeLayer layer];
+        silverArc.frame = bubble.bounds;
+        silverArc.path = ringPath.CGPath;
+        silverArc.fillColor = [UIColor clearColor].CGColor;
+        silverArc.strokeColor = [UIColor colorWithRed:226.0/255.0 green:232.0/255.0 blue:240.0/255.0 alpha:0.85].CGColor;
+        silverArc.lineWidth = 1.8;
+        silverArc.lineCap = kCALineCapRound;
+        silverArc.strokeStart = 0.52;
+        silverArc.strokeEnd = 0.74;
+        [spinnerHost.layer addSublayer:silverArc];
+        [bubble addSubview:spinnerHost];
+
+        /* Side soundwave brackets for listening state (Cyan left, Soul Red right) */
+        UIColor *cyanCol = cpvn_hud_accent_color(@"listening");
+        UIColor *redCol = cpvn_kodo_soul_red();
+        CAShapeLayer *lInner = [self makeWaveArcWithRadius:13.0 startAngle:(CGFloat)(M_PI - 0.52) endAngle:(CGFloat)(M_PI + 0.52) color:cyanCol lineWidth:1.8];
+        CAShapeLayer *lOuter = [self makeWaveArcWithRadius:17.5 startAngle:(CGFloat)(M_PI - 0.42) endAngle:(CGFloat)(M_PI + 0.42) color:cyanCol lineWidth:1.4];
+        CAShapeLayer *rInner = [self makeWaveArcWithRadius:13.0 startAngle:-0.52f endAngle:0.52f color:redCol lineWidth:1.8];
+        CAShapeLayer *rOuter = [self makeWaveArcWithRadius:17.5 startAngle:-0.42f endAngle:0.42f color:redCol lineWidth:1.4];
+        [bubble.layer addSublayer:lInner];
+        [bubble.layer addSublayer:lOuter];
+        [bubble.layer addSublayer:rInner];
+        [bubble.layer addSublayer:rOuter];
+
+        /* Crisp white mic glyph + small status LED dot */
+        UIImage *micImg = nil;
+        if ([UIImage respondsToSelector:@selector(systemImageNamed:withConfiguration:)]) {
+            UIImageSymbolConfiguration *symCfg = [UIImageSymbolConfiguration configurationWithPointSize:19.0 weight:UIImageSymbolWeightSemibold];
+            micImg = [UIImage systemImageNamed:@"mic.fill" withConfiguration:symCfg];
+        }
+        if (!micImg) {
+            micImg = [UIImage systemImageNamed:@"mic.fill"];
+        }
+        UIImageView *micView = [[UIImageView alloc] initWithFrame:CGRectMake(13.0, 11.5, 24.0, 24.0)];
+        micView.contentMode = UIViewContentModeScaleAspectFit;
+        micView.tintColor = [UIColor whiteColor];
+        micView.userInteractionEnabled = NO;
+        if (micImg) {
+            micView.image = micImg;
+            [bubble addSubview:micView];
+        } else {
+            [bubble addSubview:micView];
+            [self buildFallbackMicLayerInView:bubble];
+            self.micFallbackLayer.hidden = NO;
+        }
+
+        UIView *dot = [[UIView alloc] initWithFrame:CGRectMake(22.5, 38.0, 5.0, 5.0)];
+        dot.layer.cornerRadius = 2.5;
+        dot.backgroundColor = redCol;
+        dot.alpha = 0.0;
+        dot.userInteractionEnabled = NO;
+        [bubble addSubview:dot];
+
+        /* Gestures: Tap (voice/cancel), Pan (drag + snap edge), Long-press (0.65s -> Split Dashboard) */
+        UILongPressGestureRecognizer *longPress = [[UILongPressGestureRecognizer alloc] initWithTarget:self action:@selector(handleLongPress:)];
+        longPress.minimumPressDuration = kCPVNBubbleLongPressSec;
+        longPress.allowableMovement = 12.0;
+        [bubble addGestureRecognizer:longPress];
+
+        UIPanGestureRecognizer *pan = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(handlePan:)];
+        pan.maximumNumberOfTouches = 1;
+        [bubble addGestureRecognizer:pan];
+
+        UITapGestureRecognizer *tap = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(handleTap:)];
+        [tap requireGestureRecognizerToFail:longPress];
+        [tap requireGestureRecognizerToFail:pan];
+        [bubble addGestureRecognizer:tap];
+
+        [vc.view addSubview:bubble];
+        win.bubbleView = bubble;
+
+        self.window = win;
+        self.attachedScene = scene;
+        self.bubbleView = bubble;
+        self.blurView = blurView;
+        self.rimLayer = rim;
+        self.glowRingLayer = glowRing;
+        self.spinnerHostView = spinnerHost;
+        self.spinnerAmberLayer = amberArc;
+        self.spinnerSilverLayer = silverArc;
+        self.waveArcLayers = @[ lInner, lOuter, rInner, rOuter ];
+        self.micImageView = micView;
+        self.statusDotView = dot;
+
+        [self applySavedPositionAnimated:NO dashboard:dashboard];
+        cpvn_log([NSString stringWithFormat:@"BUBBLE_READY style=aero_mic_glass size=%.0f edge=%@ y_frac=%.3f bounds=%.0fx%.0f",
+                  kCPVNBubbleSize, self.isRightEdge ? @"right" : @"left", (double)self.yFrac,
+                  bounds.size.width, bounds.size.height]);
+    } else {
+        self.window.windowLevel = targetLevel;
+        CGRect bounds = scene.coordinateSpace.bounds;
+        if (!CGRectIsEmpty(bounds) && !CGRectEqualToRect(self.window.frame, bounds)) {
+            self.window.frame = bounds;
+            [self applySavedPositionAnimated:NO dashboard:dashboard];
+        }
+    }
+    return YES;
+}
+
+- (void)applySavedPositionAnimated:(BOOL)animated dashboard:(id)dashboard {
+    if (!self.window || !self.bubbleView) {
+        return;
+    }
+    CGRect usable = cpvn_safe_usable_rect(self.window.bounds, dashboard);
+    CGFloat half = kCPVNBubbleSize * 0.5;
+    CGFloat minY = usable.origin.y + kCPVNBubbleMarginY + half;
+    CGFloat maxY = MAX(minY, CGRectGetMaxY(usable) - kCPVNBubbleMarginY - half);
+    CGFloat clampedFrac = self.yFrac;
+    if (!isfinite(clampedFrac)) clampedFrac = kCPVNBubbleDefaultYFrac;
+    if (clampedFrac < 0.0) clampedFrac = 0.0;
+    if (clampedFrac > 1.0) clampedFrac = 1.0;
+    CGFloat cx = self.isRightEdge
+        ? (CGRectGetMaxX(usable) - kCPVNBubbleMarginX - half)
+        : (usable.origin.x + kCPVNBubbleMarginX + half);
+    CGFloat cy = minY + clampedFrac * (maxY - minY);
+    if (animated) {
+        [UIView animateWithDuration:0.28
+                              delay:0.0
+             usingSpringWithDamping:0.78
+              initialSpringVelocity:0.35
+                            options:UIViewAnimationOptionBeginFromCurrentState | UIViewAnimationOptionAllowUserInteraction
+                         animations:^{
+                             self.bubbleView.center = CGPointMake(cx, cy);
+                         }
+                         completion:nil];
+    } else {
+        self.bubbleView.center = CGPointMake(cx, cy);
+    }
+}
+
+- (void)startSpinnerAnimation {
+    if (!self.spinnerHostView) {
+        return;
+    }
+    if ([self.spinnerHostView.layer animationForKey:@"cpvn_spin"] != nil) {
+        return;
+    }
+    CABasicAnimation *spin = [CABasicAnimation animationWithKeyPath:@"transform.rotation.z"];
+    spin.fromValue = @0.0;
+    spin.toValue = @(2.0 * M_PI);
+    spin.duration = 0.95;
+    spin.repeatCount = HUGE_VALF;
+    spin.removedOnCompletion = NO;
+    [self.spinnerHostView.layer addAnimation:spin forKey:@"cpvn_spin"];
+}
+
+- (void)stopSpinnerAnimation {
+    if (self.spinnerHostView) {
+        [self.spinnerHostView.layer removeAnimationForKey:@"cpvn_spin"];
+    }
+}
+
+- (void)updateWaveArcsForLevel:(double)level active:(BOOL)active {
+    if (self.waveArcLayers.count != 4) {
+        return;
+    }
+    double clamped = level;
+    if (!isfinite(clamped) || clamped < 0.0) clamped = 0.0;
+    if (clamped > 1.0) clamped = 1.0;
+    if (!active) {
+        for (CAShapeLayer *arc in self.waveArcLayers) {
+            arc.opacity = 0.0f;
+        }
+        return;
+    }
+    float innerOp = (float)(0.58 + clamped * 0.42);
+    float outerOp = (float)(0.26 + clamped * 0.62);
+    self.waveArcLayers[0].opacity = innerOp;
+    self.waveArcLayers[1].opacity = outerOp;
+    self.waveArcLayers[2].opacity = innerOp;
+    self.waveArcLayers[3].opacity = outerOp;
+    self.waveArcLayers[0].lineWidth = (CGFloat)(1.5 + clamped * 0.9);
+    self.waveArcLayers[2].lineWidth = (CGFloat)(1.5 + clamped * 0.9);
+}
+
+- (void)scheduleIdleDimForGen:(uint64_t)gen delay:(NSTimeInterval)delaySec {
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delaySec * (double)NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+                       __strong typeof(weakSelf) s = weakSelf;
+                       if (!s || s.stateGen != gen || s.isDragging) return;
+                       if (![s.phase isEqualToString:@"idle"]) return;
+                       [UIView animateWithDuration:0.45
+                                             delay:0.0
+                                           options:UIViewAnimationOptionBeginFromCurrentState | UIViewAnimationOptionAllowUserInteraction
+                                        animations:^{
+                                            s.bubbleView.alpha = kCPVNBubbleIdleAlpha;
+                                        }
+                                        completion:nil];
+                   });
+}
+
+- (void)setPhase:(NSString *)phase level:(double)level autoResetMs:(int)autoResetMs {
+    NSString *safePhase = (phase && phase.length > 0) ? [phase lowercaseString] : @"idle";
+    if ([safePhase isEqualToString:@"hide"]) {
+        safePhase = @"idle";
+    }
+    BOOL wasListening = [self.phase isEqualToString:@"listening"];
+    self.phase = safePhase;
+    self.stateGen += 1ULL;
+    uint64_t gen = self.stateGen;
+
+    if (!self.bubbleView) {
+        return;
+    }
+    BOOL isListening = [safePhase isEqualToString:@"listening"];
+    BOOL isProcessing = [safePhase isEqualToString:@"processing"];
+    BOOL isResult = [safePhase isEqualToString:@"result"];
+    BOOL isError = [safePhase isEqualToString:@"error"];
+
+    if (isListening && !wasListening) {
+        self.listeningEnteredSec = cpvn_monotonic_sec();
+    }
+
+    UIColor *silverRim = [UIColor colorWithRed:218.0/255.0 green:226.0/255.0 blue:236.0/255.0 alpha:0.52];
+    if (isListening) {
+        self.rimLayer.strokeColor = [UIColor colorWithRed:218.0/255.0 green:226.0/255.0 blue:236.0/255.0 alpha:0.18].CGColor;
+        self.glowRingLayer.opacity = 1.0f;
+        self.spinnerHostView.alpha = 0.0;
+        [self stopSpinnerAnimation];
+        [self updateWaveArcsForLevel:level active:YES];
+        self.statusDotView.backgroundColor = cpvn_kodo_soul_red();
+        self.statusDotView.alpha = 1.0;
+        self.bubbleView.layer.shadowColor = cpvn_kodo_soul_red().CGColor;
+        self.bubbleView.layer.shadowOpacity = 0.72f;
+        self.bubbleView.layer.shadowRadius = 11.0;
+        [UIView animateWithDuration:0.16 animations:^{
+            self.bubbleView.alpha = 1.0;
+        }];
+    } else if (isProcessing) {
+        self.rimLayer.strokeColor = silverRim.CGColor;
+        self.glowRingLayer.opacity = 0.0f;
+        [self updateWaveArcsForLevel:0.0 active:NO];
+        self.spinnerHostView.alpha = 1.0;
+        [self startSpinnerAnimation];
+        self.statusDotView.backgroundColor = cpvn_hud_accent_color(@"processing");
+        self.statusDotView.alpha = 1.0;
+        self.bubbleView.layer.shadowColor = cpvn_hud_accent_color(@"processing").CGColor;
+        self.bubbleView.layer.shadowOpacity = 0.55f;
+        self.bubbleView.layer.shadowRadius = 9.0;
+        [UIView animateWithDuration:0.16 animations:^{
+            self.bubbleView.alpha = 1.0;
+        }];
+    } else if (isResult || isError) {
+        UIColor *accent = cpvn_hud_accent_color(safePhase);
+        self.rimLayer.strokeColor = accent.CGColor;
+        self.glowRingLayer.opacity = 0.0f;
+        [self updateWaveArcsForLevel:0.0 active:NO];
+        self.spinnerHostView.alpha = 0.0;
+        [self stopSpinnerAnimation];
+        self.statusDotView.backgroundColor = accent;
+        self.statusDotView.alpha = 1.0;
+        self.bubbleView.layer.shadowColor = accent.CGColor;
+        self.bubbleView.layer.shadowOpacity = 0.60f;
+        self.bubbleView.layer.shadowRadius = 9.0;
+        [UIView animateWithDuration:0.16 animations:^{
+            self.bubbleView.alpha = 1.0;
+        }];
+    } else {
+        self.rimLayer.strokeColor = silverRim.CGColor;
+        self.glowRingLayer.opacity = 0.0f;
+        [self updateWaveArcsForLevel:0.0 active:NO];
+        self.spinnerHostView.alpha = 0.0;
+        [self stopSpinnerAnimation];
+        self.statusDotView.alpha = 0.0;
+        self.bubbleView.layer.shadowColor = [UIColor blackColor].CGColor;
+        self.bubbleView.layer.shadowOpacity = 0.45f;
+        self.bubbleView.layer.shadowRadius = 8.0;
+        [self scheduleIdleDimForGen:gen delay:kCPVNBubbleIdleDimDelaySec];
+    }
+
+    if (isListening || isProcessing || isResult || isError) {
+        int ms = autoResetMs;
+        if (ms <= 0) {
+            ms = isListening ? 15000 : (isProcessing ? 12000 : 2200);
+        }
+        if (ms > 15000) ms = 15000;
+        __weak typeof(self) weakSelf = self;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)ms * (int64_t)NSEC_PER_MSEC),
+                       dispatch_get_main_queue(), ^{
+                           __strong typeof(weakSelf) s = weakSelf;
+                           if (!s || s.stateGen != gen) return;
+                           [s setPhase:@"idle" level:0.0 autoResetMs:0];
+                       });
+    }
+}
+
+- (void)ensureVisibleIfEnabled {
+    if (!gIsCarPlayApp) {
+        return;
+    }
+    cpvn_prefs_t prefs = cpvn_load_prefs();
+    if (!prefs.enabled || !prefs.floatingBubbleEnabled) {
+        if (self.window) {
+            self.window.hidden = YES;
+        }
+        return;
+    }
+    id dashboard = cpvn_carplay_dashboard_instance();
+    if (![self ensureWindowForDashboard:dashboard]) {
+        return;
+    }
+    self.window.hidden = NO;
+    if ([self.phase isEqualToString:@"idle"]) {
+        [self scheduleIdleDimForGen:self.stateGen delay:kCPVNBubbleIdleDimDelaySec];
+    }
+}
+
+- (void)applyHudPayload:(NSDictionary *)payload {
+    if (!gIsCarPlayApp || ![payload isKindOfClass:[NSDictionary class]]) {
+        return;
+    }
+    cpvn_prefs_t prefs = cpvn_load_prefs();
+    if (!prefs.enabled || !prefs.floatingBubbleEnabled) {
+        if (self.window) {
+            self.window.hidden = YES;
+        }
+        return;
+    }
+    id seqObj = payload[@"seq"];
+    uint64_t incomingSeq = [seqObj respondsToSelector:@selector(unsignedLongLongValue)] ? [seqObj unsignedLongLongValue] : 0ULL;
+    if (incomingSeq == 0ULL) {
+        return;
+    }
+    if (self.lastHudSeq != 0ULL && incomingSeq < self.lastHudSeq && (self.lastHudSeq - incomingSeq) < 64ULL) {
+        return;
+    }
+    self.lastHudSeq = incomingSeq;
+    id dashboard = cpvn_carplay_dashboard_instance();
+    if (![self ensureWindowForDashboard:dashboard]) {
+        return;
+    }
+    self.window.hidden = NO;
+    NSString *phase = [payload[@"phase"] isKindOfClass:[NSString class]] ? [(NSString *)payload[@"phase"] lowercaseString] : @"idle";
+    double level = [payload[@"level"] respondsToSelector:@selector(doubleValue)] ? [payload[@"level"] doubleValue] : 0.0;
+    int autoHideMs = [payload[@"auto_hide_ms"] respondsToSelector:@selector(intValue)] ? [payload[@"auto_hide_ms"] intValue] : 0;
+    [self setPhase:phase level:level autoResetMs:autoHideMs];
+}
+
+- (void)pulseScale {
+    if (!self.bubbleView) {
+        return;
+    }
+    self.bubbleView.alpha = 1.0;
+    [UIView animateWithDuration:0.09
+                          delay:0.0
+                        options:UIViewAnimationOptionBeginFromCurrentState | UIViewAnimationOptionAllowUserInteraction
+                     animations:^{
+                         self.bubbleView.transform = CGAffineTransformMakeScale(0.90, 0.90);
+                     }
+                     completion:^(BOOL finished) {
+                         (void)finished;
+                         [UIView animateWithDuration:0.20
+                                               delay:0.0
+                              usingSpringWithDamping:0.65
+                               initialSpringVelocity:0.5
+                                             options:UIViewAnimationOptionBeginFromCurrentState | UIViewAnimationOptionAllowUserInteraction
+                                          animations:^{
+                                              self.bubbleView.transform = CGAffineTransformIdentity;
+                                          }
+                                          completion:nil];
+                     }];
+}
+
+- (void)handleTap:(UITapGestureRecognizer *)gr {
+    if (gr.state != UIGestureRecognizerStateEnded) {
+        return;
+    }
+    [self pulseScale];
+    cpvn_prefs_t prefs = cpvn_load_prefs();
+    if (!prefs.enabled) {
+        return;
+    }
+    if ([self.phase isEqualToString:@"listening"]) {
+        double now = cpvn_monotonic_sec();
+        if (self.listeningEnteredSec > 0.0 && now >= self.listeningEnteredSec && (now - self.listeningEnteredSec) < 0.25) {
+            return;
+        }
+        uint32_t rc = notify_post(CPVN_NOTIFY_CANCEL);
+        cpvn_log([NSString stringWithFormat:@"BUBBLE_TAP action=cancel rc=%u", rc]);
+        [self setPhase:@"idle" level:0.0 autoResetMs:0];
+        return;
+    }
+    if ([self.phase isEqualToString:@"processing"]) {
+        cpvn_log(@"BUBBLE_TAP action=ignored reason=processing");
+        return;
+    }
+    BOOL inGrace = cpvn_in_carplay_startup_grace(prefs.carPlayStartupGraceSec);
+    BOOL posted = inGrace ? NO : cpvn_post_trigger_debounced(prefs.debounceSec);
+    cpvn_log([NSString stringWithFormat:@"BUBBLE_TAP action=trigger posted=%d grace_skip=%d", posted ? 1 : 0, inGrace ? 1 : 0]);
+    if (posted) {
+        [self scheduleIdleDimForGen:self.stateGen delay:kCPVNBubbleIdleDimDelaySec];
+    } else if ([self.phase isEqualToString:@"idle"]) {
+        [self scheduleIdleDimForGen:self.stateGen delay:kCPVNBubbleIdleDimDelaySec];
+    }
+}
+
+- (void)handlePan:(UIPanGestureRecognizer *)gr {
+    if (!self.window || !self.bubbleView) {
+        return;
+    }
+    id dashboard = cpvn_carplay_dashboard_instance();
+    CGRect usable = cpvn_safe_usable_rect(self.window.bounds, dashboard);
+    CGFloat half = kCPVNBubbleSize * 0.5;
+    CGFloat minX = usable.origin.x + kCPVNBubbleMarginX + half;
+    CGFloat maxX = MAX(minX, CGRectGetMaxX(usable) - kCPVNBubbleMarginX - half);
+    CGFloat minY = usable.origin.y + kCPVNBubbleMarginY + half;
+    CGFloat maxY = MAX(minY, CGRectGetMaxY(usable) - kCPVNBubbleMarginY - half);
+
+    if (gr.state == UIGestureRecognizerStateBegan) {
+        self.isDragging = YES;
+        self.dragStartCenter = self.bubbleView.center;
+        self.stateGen += 1ULL;
+        [UIView animateWithDuration:0.12 animations:^{
+            self.bubbleView.alpha = 1.0;
+        }];
+    } else if (gr.state == UIGestureRecognizerStateChanged) {
+        CGPoint trans = [gr translationInView:self.window];
+        CGFloat nx = self.dragStartCenter.x + trans.x;
+        CGFloat ny = self.dragStartCenter.y + trans.y;
+        if (nx < minX) nx = minX;
+        if (nx > maxX) nx = maxX;
+        if (ny < minY) ny = minY;
+        if (ny > maxY) ny = maxY;
+        self.bubbleView.center = CGPointMake(nx, ny);
+    } else if (gr.state == UIGestureRecognizerStateEnded || gr.state == UIGestureRecognizerStateCancelled || gr.state == UIGestureRecognizerStateFailed) {
+        self.isDragging = NO;
+        CGFloat midX = CGRectGetMidX(usable);
+        BOOL snapRight = (self.bubbleView.center.x >= midX);
+        CGFloat spanY = MAX(maxY - minY, 1.0);
+        CGFloat frac = (self.bubbleView.center.y - minY) / spanY;
+        if (frac < 0.0) frac = 0.0;
+        if (frac > 1.0) frac = 1.0;
+        self.isRightEdge = snapRight;
+        self.yFrac = frac;
+        BOOL saved = cpvn_bubble_save_pos(snapRight, frac);
+        [self applySavedPositionAnimated:YES dashboard:dashboard];
+        cpvn_log([NSString stringWithFormat:@"BUBBLE_SNAP edge=%@ y_frac=%.3f saved=%d",
+                  snapRight ? @"right" : @"left", (double)frac, saved ? 1 : 0]);
+        if ([self.phase isEqualToString:@"idle"]) {
+            [self scheduleIdleDimForGen:self.stateGen delay:kCPVNBubbleIdleDimDelaySec];
+        }
+    }
+}
+
+- (void)handleLongPress:(UILongPressGestureRecognizer *)gr {
+    if (gr.state != UIGestureRecognizerStateBegan) {
+        return;
+    }
+    [self pulseScale];
+    UIColor *flash = cpvn_hud_accent_color(@"listening");
+    self.rimLayer.strokeColor = flash.CGColor;
+    uint64_t code = cpvn_execute_go_dashboard(0ULL, "bubble_longpress");
+    cpvn_log([NSString stringWithFormat:@"BUBBLE_LONGPRESS action=godashboard code=%llu", (unsigned long long)code]);
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.45 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+                       __strong typeof(weakSelf) s = weakSelf;
+                       if (!s) return;
+                       if ([s.phase isEqualToString:@"idle"]) {
+                           s.rimLayer.strokeColor = [UIColor colorWithRed:218.0/255.0 green:226.0/255.0 blue:236.0/255.0 alpha:0.52].CGColor;
+                           [s scheduleIdleDimForGen:s.stateGen delay:kCPVNBubbleIdleDimDelaySec];
+                       }
+                   });
+}
+
+- (void)registerSceneObservers {
+    if (!gIsCarPlayApp || self.observersRegistered) {
+        return;
+    }
+    self.observersRegistered = YES;
+    NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
+    __weak typeof(self) weakSelf = self;
+    [nc addObserverForName:UISceneDidActivateNotification
+                    object:nil
+                     queue:[NSOperationQueue mainQueue]
+                usingBlock:^(NSNotification *note) {
+                    (void)note;
+                    __strong typeof(weakSelf) s = weakSelf;
+                    if (!s) return;
+                    [s ensureVisibleIfEnabled];
+                }];
+    [nc addObserverForName:UIApplicationDidBecomeActiveNotification
+                    object:nil
+                     queue:[NSOperationQueue mainQueue]
+                usingBlock:^(NSNotification *note) {
+                    (void)note;
+                    __strong typeof(weakSelf) s = weakSelf;
+                    if (!s) return;
+                    [s ensureVisibleIfEnabled];
+                }];
+    [nc addObserverForName:UISceneDidDisconnectNotification
+                    object:nil
+                     queue:[NSOperationQueue mainQueue]
+                usingBlock:^(NSNotification *note) {
+                    __strong typeof(weakSelf) s = weakSelf;
+                    if (!s) return;
+                    if (s.attachedScene && note.object == s.attachedScene) {
+                        cpvn_log(@"BUBBLE scene disconnected; tearing down window");
+                        [s teardownWindow];
+                    }
+                }];
+}
+
+@end
+
 static void cpvn_handle_hud_notify(void) {
     int fd = open(CPVN_HUD_PATH, O_RDONLY | O_NOFOLLOW);
     if (fd < 0) {
@@ -2486,6 +3404,7 @@ static void cpvn_handle_hud_notify(void) {
     id obj = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
     if ([obj isKindOfClass:[NSDictionary class]]) {
         [[CPVNHudController shared] applyPayload:(NSDictionary *)obj];
+        [[CPVNBubbleController shared] applyHudPayload:(NSDictionary *)obj];
     }
 }
 
@@ -3221,6 +4140,323 @@ static void cpvn_register_carplay_openapp_bridge(void) {
               rc == NOTIFY_STATUS_OK ? 1 : 0, rc, gCarPlayOpenAppAckToken != NOTIFY_TOKEN_INVALID ? 1 : 0]);
 }
 
+static void cpvn_carplay_godashboard_ack(uint64_t seq, uint64_t code) {
+    if (seq == 0ULL) {
+        return;
+    }
+    if (gCarPlayGoDashboardAckToken == NOTIFY_TOKEN_INVALID) {
+        int tok = NOTIFY_TOKEN_INVALID;
+        if (notify_register_check(CPVN_NOTIFY_CARPLAY_GODASHBOARD_ACK, &tok) == NOTIFY_STATUS_OK) {
+            gCarPlayGoDashboardAckToken = tok;
+        }
+    }
+    if (gCarPlayGoDashboardAckToken != NOTIFY_TOKEN_INVALID) {
+        uint64_t packed = (seq << 2) | (code & 0x3ULL);
+        (void)notify_set_state(gCarPlayGoDashboardAckToken, packed);
+    }
+}
+
+static BOOL cpvn_query_integer_getter(id obj, NSString *selName, NSInteger *outVal) {
+    if (outVal) *outVal = 0;
+    if (!obj || !selName) {
+        return NO;
+    }
+    SEL sel = NSSelectorFromString(selName);
+    if (!sel || ![obj respondsToSelector:sel]) {
+        return NO;
+    }
+    Method m = class_getInstanceMethod(object_getClass(obj), sel);
+    if (!m || method_getNumberOfArguments(m) != 2u) {
+        return NO;
+    }
+    char *ret = method_copyReturnType(m);
+    if (!ret) {
+        return NO;
+    }
+    BOOL ok = (strcmp(ret, "q") == 0 || strcmp(ret, "Q") == 0 || strcmp(ret, "l") == 0 || strcmp(ret, "i") == 0);
+    free(ret);
+    if (!ok) {
+        return NO;
+    }
+    @try {
+        NSInteger v = ((NSInteger (*)(id, SEL))objc_msgSend)(obj, sel);
+        if (outVal) *outVal = v;
+        return YES;
+    } @catch (NSException *ex) {
+        (void)ex;
+        return NO;
+    }
+}
+
+static BOOL cpvn_call_void_no_arg(id obj, NSString *selName) {
+    if (!obj || !selName) {
+        return NO;
+    }
+    SEL sel = NSSelectorFromString(selName);
+    if (!sel || ![obj respondsToSelector:sel]) {
+        return NO;
+    }
+    Method m = class_getInstanceMethod(object_getClass(obj), sel);
+    if (!m || method_getNumberOfArguments(m) != 2u) {
+        return NO;
+    }
+    char *ret = method_copyReturnType(m);
+    BOOL isVoid = (ret && strcmp(ret, "v") == 0);
+    if (ret) free(ret);
+    if (!isVoid) {
+        return NO;
+    }
+    @try {
+        ((void (*)(id, SEL))objc_msgSend)(obj, sel);
+        return YES;
+    } @catch (NSException *ex) {
+        (void)ex;
+        return NO;
+    }
+}
+
+static BOOL cpvn_call_void_bool_arg(id obj, NSString *selName, BOOL val) {
+    if (!obj || !selName) {
+        return NO;
+    }
+    SEL sel = NSSelectorFromString(selName);
+    if (!sel || ![obj respondsToSelector:sel]) {
+        return NO;
+    }
+    Method m = class_getInstanceMethod(object_getClass(obj), sel);
+    if (!m || method_getNumberOfArguments(m) != 3u) {
+        return NO;
+    }
+    char *ret = method_copyReturnType(m);
+    char *arg = method_copyArgumentType(m, 2u);
+    BOOL ok = (ret && strcmp(ret, "v") == 0 && arg && (strcmp(arg, "B") == 0 || strcmp(arg, "c") == 0));
+    if (ret) free(ret);
+    if (arg) free(arg);
+    if (!ok) {
+        return NO;
+    }
+    @try {
+        ((void (*)(id, SEL, BOOL))objc_msgSend)(obj, sel, val);
+        return YES;
+    } @catch (NSException *ex) {
+        (void)ex;
+        return NO;
+    }
+}
+
+static BOOL cpvn_call_void_nsinteger_arg(id obj, NSString *selName, NSInteger val) {
+    if (!obj || !selName) {
+        return NO;
+    }
+    SEL sel = NSSelectorFromString(selName);
+    if (!sel || ![obj respondsToSelector:sel]) {
+        return NO;
+    }
+    Method m = class_getInstanceMethod(object_getClass(obj), sel);
+    if (!m || method_getNumberOfArguments(m) != 3u) {
+        return NO;
+    }
+    char *ret = method_copyReturnType(m);
+    char *arg = method_copyArgumentType(m, 2u);
+    BOOL ok = (ret && strcmp(ret, "v") == 0 && arg && (strcmp(arg, "q") == 0 || strcmp(arg, "Q") == 0 || strcmp(arg, "l") == 0 || strcmp(arg, "i") == 0));
+    if (ret) free(ret);
+    if (arg) free(arg);
+    if (!ok) {
+        return NO;
+    }
+    @try {
+        ((void (*)(id, SEL, NSInteger))objc_msgSend)(obj, sel, val);
+        return YES;
+    } @catch (NSException *ex) {
+        (void)ex;
+        return NO;
+    }
+}
+
+static id cpvn_query_id_getter(id obj, NSString *selName) {
+    if (!obj || !selName) {
+        return nil;
+    }
+    SEL sel = NSSelectorFromString(selName);
+    if (!sel || ![obj respondsToSelector:sel]) {
+        return nil;
+    }
+    Method m = class_getInstanceMethod(object_getClass(obj), sel);
+    if (!m || method_getNumberOfArguments(m) != 2u) {
+        return nil;
+    }
+    char *ret = method_copyReturnType(m);
+    BOOL isObj = (ret && ret[0] == '@');
+    if (ret) free(ret);
+    if (!isObj) {
+        return nil;
+    }
+    @try {
+        return ((id (*)(id, SEL))objc_msgSend)(obj, sel);
+    } @catch (NSException *ex) {
+        (void)ex;
+        return nil;
+    }
+}
+
+static uint64_t cpvn_execute_go_dashboard(uint64_t seq, const char *sourceTag) {
+    const char *src = sourceTag ? sourceTag : "ipc";
+    @try {
+        id dashboard = cpvn_carplay_dashboard_instance();
+        if (!dashboard) {
+            cpvn_log([NSString stringWithFormat:@"CARPLAY_GODASHBOARD seq=%llu src=%s ok=0 reason=no_dashboard",
+                      (unsigned long long)seq, src]);
+            return 3ULL;
+        }
+
+        /* Detect active/foreground app & home/root VC safely (read-only) */
+        id activeApp = cpvn_query_id_getter(dashboard, @"activeApplication")
+                    ?: cpvn_query_id_getter(dashboard, @"foregroundApplication")
+                    ?: cpvn_query_id_getter(dashboard, @"currentApplication");
+        id rootVC = cpvn_query_id_getter(dashboard, @"rootViewController")
+                 ?: cpvn_query_id_getter(dashboard, @"baseViewController");
+        id homeVC = cpvn_query_id_getter(dashboard, @"homeViewController")
+                 ?: cpvn_query_id_getter(rootVC, @"homeViewController")
+                 ?: cpvn_query_id_getter(rootVC, @"todayViewController");
+
+        BOOL isDashFlag = NO;
+        BOOL hasDashFlag = cpvn_query_bool_getter(dashboard, @"isShowingDashboard", &isDashFlag)
+                        || cpvn_query_bool_getter(dashboard, @"isDashboardVisible", &isDashFlag)
+                        || cpvn_query_bool_getter(dashboard, @"showingDashboard", &isDashFlag)
+                        || cpvn_query_bool_getter(rootVC, @"isShowingDashboard", &isDashFlag)
+                        || cpvn_query_bool_getter(homeVC, @"isShowingDashboard", &isDashFlag)
+                        || cpvn_query_bool_getter(homeVC, @"isShowingTodayView", &isDashFlag);
+
+        NSInteger pageIdx = -1;
+        BOOL hasPageIdx = cpvn_query_integer_getter(homeVC, @"currentPageIndex", &pageIdx)
+                       || cpvn_query_integer_getter(rootVC, @"currentPageIndex", &pageIdx)
+                       || cpvn_query_integer_getter(dashboard, @"currentPageIndex", &pageIdx);
+
+        /* Already showing Split-Screen Dashboard? Never toggle blindly! */
+        if (!activeApp && ((hasDashFlag && isDashFlag) || (hasPageIdx && pageIdx == 0))) {
+            cpvn_log([NSString stringWithFormat:@"CARPLAY_GODASHBOARD seq=%llu src=%s ok=1 code=2 reason=already_dashboard page=%ld",
+                      (unsigned long long)seq, src, (long)pageIdx]);
+            return 2ULL;
+        }
+
+        /* Step 1: Prefer explicit non-toggling Dashboard / Today view selectors */
+        static NSString *const kDashBoolSelectors[] = {
+            @"showDashboardWithAnimation:",
+            @"setDashboardVisible:",
+            @"showTodayViewController:"
+        };
+        static NSString *const kDashVoidSelectors[] = {
+            @"presentDashboard",
+            @"switchToDashboard",
+            @"activateDashboard",
+            @"showDashboard"
+        };
+        id targets[3] = { dashboard, rootVC, homeVC };
+        for (int ti = 0; ti < 3; ti++) {
+            id tgt = targets[ti];
+            if (!tgt) continue;
+            for (size_t si = 0; si < sizeof(kDashBoolSelectors) / sizeof(kDashBoolSelectors[0]); si++) {
+                if (cpvn_call_void_bool_arg(tgt, kDashBoolSelectors[si], YES)) {
+                    cpvn_log([NSString stringWithFormat:@"CARPLAY_GODASHBOARD seq=%llu src=%s ok=1 code=1 via=%@",
+                              (unsigned long long)seq, src, kDashBoolSelectors[si]]);
+                    return 1ULL;
+                }
+            }
+            for (size_t si = 0; si < sizeof(kDashVoidSelectors) / sizeof(kDashVoidSelectors[0]); si++) {
+                if (cpvn_call_void_no_arg(tgt, kDashVoidSelectors[si])) {
+                    cpvn_log([NSString stringWithFormat:@"CARPLAY_GODASHBOARD seq=%llu src=%s ok=1 code=1 via=%@",
+                              (unsigned long long)seq, src, kDashVoidSelectors[si]]);
+                    return 1ULL;
+                }
+            }
+        }
+
+        /* Step 2: If positively on icon grid (no active app & pageIdx > 0), snap to page 0 explicitly */
+        if (!activeApp && hasPageIdx && pageIdx > 0) {
+            for (int ti = 0; ti < 3; ti++) {
+                if (cpvn_call_void_nsinteger_arg(targets[ti], @"setCurrentPageIndex:", 0)) {
+                    cpvn_log([NSString stringWithFormat:@"CARPLAY_GODASHBOARD seq=%llu src=%s ok=1 code=1 via=setCurrentPageIndex_0 prev_page=%ld",
+                              (unsigned long long)seq, src, (long)pageIdx]);
+                    return 1ULL;
+                }
+            }
+            cpvn_log([NSString stringWithFormat:@"CARPLAY_GODASHBOARD seq=%llu src=%s ok=0 code=3 reason=icon_grid_no_direct_api page=%ld",
+                      (unsigned long long)seq, src, (long)pageIdx]);
+            return 3ULL;
+        }
+
+        /* Step 3: Safe CAREvent(type=1) return only when not positively known to be on dashboard/icon-grid */
+        id envCfg = cpvn_query_id_getter(dashboard, @"environmentConfiguration");
+        if (envCfg) {
+            id session = cpvn_query_id_getter(envCfg, @"session");
+            SEL takeSel = NSSelectorFromString(@"takeScreenForClient:reason:");
+            if (session && takeSel && [session respondsToSelector:takeSel]) {
+                @try {
+                    ((void (*)(id, SEL, id, id))objc_msgSend)(session, takeSel, @"com.apple.CarPlayApp", @"iOS UI requested");
+                } @catch (NSException *ex) { (void)ex; }
+            }
+        }
+        Class eventCls = NSClassFromString(@"CAREvent");
+        SEL eventSel = NSSelectorFromString(@"eventWithType:context:");
+        SEL handleSel = NSSelectorFromString(@"handleEvent:");
+        if (!eventCls || !eventSel || ![eventCls respondsToSelector:eventSel] ||
+            !handleSel || ![dashboard respondsToSelector:handleSel]) {
+            cpvn_log([NSString stringWithFormat:@"CARPLAY_GODASHBOARD seq=%llu src=%s ok=0 code=3 reason=no_event_api",
+                      (unsigned long long)seq, src]);
+            return 3ULL;
+        }
+        id event = ((id (*)(Class, SEL, NSInteger, id))objc_msgSend)(eventCls, eventSel, (NSInteger)1, @"CPVNGoDashboard");
+        if (!event) {
+            cpvn_log([NSString stringWithFormat:@"CARPLAY_GODASHBOARD seq=%llu src=%s ok=0 code=3 reason=event_nil",
+                      (unsigned long long)seq, src]);
+            return 3ULL;
+        }
+        ((void (*)(id, SEL, id))objc_msgSend)(dashboard, handleSel, event);
+        cpvn_log([NSString stringWithFormat:@"CARPLAY_GODASHBOARD seq=%llu src=%s ok=1 code=1 via=car_event_1 active_app=%d",
+                  (unsigned long long)seq, src, activeApp != nil ? 1 : 0]);
+        return 1ULL;
+    } @catch (NSException *ex) {
+        cpvn_log([NSString stringWithFormat:@"CARPLAY_GODASHBOARD seq=%llu src=%s ok=0 code=3 reason=exception ex=%@",
+                  (unsigned long long)seq, src, ex.name ?: @"?"]);
+        return 3ULL;
+    }
+}
+
+static void cpvn_handle_carplay_godashboard_notify(void) {
+    int fd = open(CPVN_CARPLAY_GODASHBOARD_PATH, O_RDONLY | O_NOFOLLOW);
+    if (fd < 0) {
+        return;
+    }
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0 || (uint64_t)st.st_size > CPVN_GODASHBOARD_MAX_BYTES) {
+        close(fd);
+        (void)unlink(CPVN_CARPLAY_GODASHBOARD_PATH);
+        return;
+    }
+    char buf[CPVN_GODASHBOARD_MAX_BYTES + 1];
+    size_t total = 0;
+    while (total < CPVN_GODASHBOARD_MAX_BYTES) {
+        ssize_t n = read(fd, buf + total, CPVN_GODASHBOARD_MAX_BYTES - total);
+        if (n <= 0) break;
+        total += (size_t)n;
+    }
+    close(fd);
+    (void)unlink(CPVN_CARPLAY_GODASHBOARD_PATH);
+    buf[total] = '\0';
+
+    while (total > 0 && (buf[total - 1] == '\n' || buf[total - 1] == '\r' || buf[total - 1] == ' ')) {
+        buf[--total] = '\0';
+    }
+    char *endPtr = NULL;
+    unsigned long long seqULL = strtoull(buf, &endPtr, 10);
+    if (!endPtr || *endPtr != '\0' || seqULL == 0ULL || seqULL > 0x3FFFFFFFFFFFFFFFULL) {
+        return;
+    }
+    uint64_t seq = (uint64_t)seqULL;
+    uint64_t code = cpvn_execute_go_dashboard(seq, "ipc");
+    cpvn_carplay_godashboard_ack(seq, code);
+}
+
 static void cpvn_register_carplay_gohome_bridge(void) {
     if (!gIsCarPlayApp || gCarPlayGoHomeNotifyToken != NOTIFY_TOKEN_INVALID) {
         return;
@@ -3242,6 +4478,29 @@ static void cpvn_register_carplay_gohome_bridge(void) {
                                            });
     cpvn_log([NSString stringWithFormat:@"CARPLAY_GOHOME_BRIDGE registered=%d rc=%u ack_ok=%d",
               rc == NOTIFY_STATUS_OK ? 1 : 0, rc, gCarPlayGoHomeAckToken != NOTIFY_TOKEN_INVALID ? 1 : 0]);
+}
+
+static void cpvn_register_carplay_godashboard_bridge(void) {
+    if (!gIsCarPlayApp || gCarPlayGoDashboardNotifyToken != NOTIFY_TOKEN_INVALID) {
+        return;
+    }
+    if (gCarPlayGoDashboardAckToken == NOTIFY_TOKEN_INVALID) {
+        int tok = NOTIFY_TOKEN_INVALID;
+        if (notify_register_check(CPVN_NOTIFY_CARPLAY_GODASHBOARD_ACK, &tok) == NOTIFY_STATUS_OK) {
+            gCarPlayGoDashboardAckToken = tok;
+        }
+    }
+    uint32_t rc = notify_register_dispatch(CPVN_NOTIFY_CARPLAY_GODASHBOARD,
+                                           &gCarPlayGoDashboardNotifyToken,
+                                           dispatch_get_main_queue(),
+                                           ^(int token) {
+                                               (void)token;
+                                               @autoreleasepool {
+                                                   cpvn_handle_carplay_godashboard_notify();
+                                               }
+                                           });
+    cpvn_log([NSString stringWithFormat:@"CARPLAY_GODASHBOARD_BRIDGE registered=%d rc=%u ack_ok=%d",
+              rc == NOTIFY_STATUS_OK ? 1 : 0, rc, gCarPlayGoDashboardAckToken != NOTIFY_TOKEN_INVALID ? 1 : 0]);
 }
 
 /* ---- CarPlay.app read-only diagnostic app dump ---- */
@@ -3672,7 +4931,7 @@ static void cpvn_install_tweak(void) {
     void *carHandle = dlopen("/System/Library/Frameworks/CarPlay.framework/CarPlay", RTLD_LAZY);
     cpvn_prefs_t prefs = cpvn_load_prefs();
 
-    cpvn_log([NSString stringWithFormat:@"INIT v%s active_intercept=1 enabled=%d short=%d long=%d btn5=%d btn6=%d grace=%.1f debounce=%.2f siriActivation=%d carPlayFw=%d carPlay=%@",
+    cpvn_log([NSString stringWithFormat:@"INIT v%s active_intercept=1 enabled=%d short=%d long=%d btn5=%d btn6=%d grace=%.1f bubble=%d debounce=%.2f siriActivation=%d carPlayFw=%d carPlay=%@",
               CPVN_VERSION,
               prefs.enabled ? 1 : 0,
               prefs.interceptShortPress ? 1 : 0,
@@ -3680,6 +4939,7 @@ static void cpvn_install_tweak(void) {
               prefs.interceptCarPlayBtn5 ? 1 : 0,
               prefs.interceptCarPlayBtn6 ? 1 : 0,
               prefs.carPlayStartupGraceSec,
+              prefs.floatingBubbleEnabled ? 1 : 0,
               prefs.debounceSec,
               siriHandle != NULL ? 1 : 0,
               carHandle != NULL ? 1 : 0,
@@ -3718,8 +4978,22 @@ static void cpvn_install_tweak(void) {
         cpvn_register_carplay_focus_bridge();
         cpvn_register_carplay_openapp_bridge();
         cpvn_register_carplay_gohome_bridge();
+        cpvn_register_carplay_godashboard_bridge();
         cpvn_register_carplay_dump_bridge();
         cpvn_record_carplay_init_ts();
+        dispatch_async(dispatch_get_main_queue(), ^{
+            @autoreleasepool {
+                [[CPVNBubbleController shared] registerSceneObservers];
+                [[CPVNBubbleController shared] ensureVisibleIfEnabled];
+            }
+        });
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(),
+                       ^{
+                           @autoreleasepool {
+                               [[CPVNBubbleController shared] ensureVisibleIfEnabled];
+                           }
+                       });
         /* One-shot read-only CarPlay Dashboard API probe for v0.5.0 prep (ZERO hooks, ZERO mutation) */
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.5 * NSEC_PER_SEC)),
                        dispatch_get_global_queue(QOS_CLASS_UTILITY, 0),

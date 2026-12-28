@@ -22,7 +22,7 @@
 #define M_PI 3.14159265358979323846
 #endif
 
-NSString *const CPVNVersionString = @"0.4.2";
+NSString *const CPVNVersionString = @"0.5.0";
 NSString *const CPVNPrefsPath = @"/var/jb/var/mobile/Library/Preferences/com.hoan.carplayvnvoice.plist";
 NSString *const CPVNStatePath = @"/var/jb/tmp/carplay-vn-voice-state.json";
 NSString *const CPVNLogPath = @"/var/jb/tmp/carplay-vn-voice-daemon.log";
@@ -34,6 +34,7 @@ NSString *const CPVNVoicePromptsDir = @"/var/jb/Library/Application Support/CarP
 NSString *const CPVNCarPlayFocusPath = @"/var/jb/tmp/carplay-vn-voice-carplay-focus.txt";
 NSString *const CPVNCarPlayOpenAppPath = @"/var/jb/tmp/carplay-vn-voice-carplay-openapp.txt";
 NSString *const CPVNCarPlayGoHomePath = @"/var/jb/tmp/carplay-vn-voice-carplay-gohome.txt";
+NSString *const CPVNCarPlayGoDashboardPath = @"/var/jb/tmp/carplay-vn-voice-carplay-godashboard.txt";
 NSString *const CPVNCarPlayAppsDumpPath = @"/var/jb/tmp/carplay-vn-voice-carplay-apps.json";
 
 const char *const CPVNNotifyTrigger = "com.hoan.carplayvnvoice.trigger";
@@ -48,6 +49,8 @@ const char *const CPVNNotifyCarPlayOpenApp = "com.hoan.carplayvnvoice.carplay_op
 const char *const CPVNNotifyCarPlayOpenAppAck = "com.hoan.carplayvnvoice.carplay_openapp.ack";
 const char *const CPVNNotifyCarPlayGoHome = "com.hoan.carplayvnvoice.carplay_gohome";
 const char *const CPVNNotifyCarPlayGoHomeAck = "com.hoan.carplayvnvoice.carplay_gohome.ack";
+const char *const CPVNNotifyCarPlayGoDashboard = "com.hoan.carplayvnvoice.carplay_godashboard";
+const char *const CPVNNotifyCarPlayGoDashboardAck = "com.hoan.carplayvnvoice.carplay_godashboard.ack";
 const char *const CPVNNotifyCarPlayDump = "com.hoan.carplayvnvoice.carplay_dump";
 const char *const CPVNNotifyCarPlayDumpAck = "com.hoan.carplayvnvoice.carplay_dump.ack";
 const char *const CPVNNotifyYTMOpenURL = CPVN_NOTIFY_YTM_OPENURL;
@@ -214,12 +217,14 @@ CPVNConfig CPVNDefaultConfig(void) {
     cfg.hardMaxTimeoutSec = 8.0;
     cfg.ttsConfirmation = YES;
     cfg.hudEnabled = YES;
+    cfg.floatingBubbleEnabled = YES;
     strlcpy(cfg.voicePromptMode, "bundled_first", sizeof(cfg.voicePromptMode));
     strlcpy(cfg.ytmRouteMode, "ytm_inprocess", sizeof(cfg.ytmRouteMode));
     cfg.ytmCarBridgeBundleID[0] = '\0';
     cfg.carBridgePortalBundleID[0] = '\0';
     cfg.ytmOpenCarBridgePortal = YES;
     cfg.keepSplitDashboard = YES;
+    cfg.splitDashboardNavDelaySec = 2.2;
     cfg.volumeStep = 0.15;
     return cfg;
 }
@@ -238,12 +243,14 @@ NSDictionary<NSString *, id> *CPVNConfigToDict(const CPVNConfig *cfg) {
         @"hard_max_timeout_sec": @(cfg->hardMaxTimeoutSec),
         @"tts_confirmation": @(cfg->ttsConfirmation),
         @"hud_enabled": @(cfg->hudEnabled),
+        @"floating_bubble_enabled": @(cfg->floatingBubbleEnabled),
         @"voice_prompt_mode": [NSString stringWithUTF8String:cfg->voicePromptMode] ?: @"bundled_first",
         @"ytm_route_mode": [NSString stringWithUTF8String:cfg->ytmRouteMode] ?: @"ytm_inprocess",
         @"ytm_carbridge_bundle_id": [NSString stringWithUTF8String:cfg->ytmCarBridgeBundleID] ?: @"",
         @"carbridge_portal_bundle_id": [NSString stringWithUTF8String:cfg->carBridgePortalBundleID] ?: @"",
         @"ytm_open_carbridge_portal": @(cfg->ytmOpenCarBridgePortal),
         @"keep_split_dashboard": @(cfg->keepSplitDashboard),
+        @"split_dashboard_nav_delay_sec": @(cfg->splitDashboardNavDelaySec),
         @"volume_step": @(cfg->volumeStep)
     };
 }
@@ -471,6 +478,8 @@ typedef NS_ENUM(NSInteger, CPVNVoiceState) {
 @property (nonatomic, assign) int carPlayFocusAckToken;
 @property (nonatomic, assign) int carPlayOpenAppAckToken;
 @property (nonatomic, assign) int carPlayGoHomeAckToken;
+@property (nonatomic, assign) int carPlayGoDashboardAckToken;
+@property (nonatomic, assign) uint64_t splitDashTimerGen;
 @property (nonatomic, assign) int carPlayDumpNotifyToken;
 @property (nonatomic, assign) int carPlayDumpAckToken;
 @property (nonatomic, assign) int ytmVidHiToken;
@@ -524,6 +533,8 @@ typedef NS_ENUM(NSInteger, CPVNVoiceState) {
         _carPlayFocusAckToken = NOTIFY_TOKEN_INVALID;
         _carPlayOpenAppAckToken = NOTIFY_TOKEN_INVALID;
         _carPlayGoHomeAckToken = NOTIFY_TOKEN_INVALID;
+        _carPlayGoDashboardAckToken = NOTIFY_TOKEN_INVALID;
+        _splitDashTimerGen = 0;
         _carPlayDumpNotifyToken = NOTIFY_TOKEN_INVALID;
         _carPlayDumpAckToken = NOTIFY_TOKEN_INVALID;
         _ytmVidHiToken = NOTIFY_TOKEN_INVALID;
@@ -558,6 +569,10 @@ typedef NS_ENUM(NSInteger, CPVNVoiceState) {
     if (_carPlayGoHomeAckToken != NOTIFY_TOKEN_INVALID) {
         notify_cancel(_carPlayGoHomeAckToken);
         _carPlayGoHomeAckToken = NOTIFY_TOKEN_INVALID;
+    }
+    if (_carPlayGoDashboardAckToken != NOTIFY_TOKEN_INVALID) {
+        notify_cancel(_carPlayGoDashboardAckToken);
+        _carPlayGoDashboardAckToken = NOTIFY_TOKEN_INVALID;
     }
     if (_carPlayDumpNotifyToken != NOTIFY_TOKEN_INVALID) {
         notify_cancel(_carPlayDumpNotifyToken);
@@ -690,6 +705,8 @@ static NSDictionary<NSString *, NSString *> *CPVNSanitizeStringDict(id raw, BOOL
             if ([v respondsToSelector:@selector(boolValue)]) cfg.ttsConfirmation = [v boolValue];
             v = dict[@"hud_enabled"];
             if ([v respondsToSelector:@selector(boolValue)]) cfg.hudEnabled = [v boolValue];
+            v = dict[@"floating_bubble_enabled"];
+            if ([v respondsToSelector:@selector(boolValue)]) cfg.floatingBubbleEnabled = [v boolValue];
             v = dict[@"voice_prompt_mode"];
             if ([v isKindOfClass:[NSString class]]) {
                 NSString *m = [[(NSString *)v stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]] lowercaseString];
@@ -720,6 +737,15 @@ static NSDictionary<NSString *, NSString *> *CPVNSanitizeStringDict(id raw, BOOL
             if ([v respondsToSelector:@selector(boolValue)]) cfg.ytmOpenCarBridgePortal = [v boolValue];
             v = dict[@"keep_split_dashboard"];
             if ([v respondsToSelector:@selector(boolValue)]) cfg.keepSplitDashboard = [v boolValue];
+            v = dict[@"split_dashboard_nav_delay_sec"];
+            if ([v respondsToSelector:@selector(doubleValue)]) {
+                double d = [v doubleValue];
+                if (isfinite(d)) {
+                    if (d < 0.8) d = 0.8;
+                    if (d > 6.0) d = 6.0;
+                    cfg.splitDashboardNavDelaySec = d;
+                }
+            }
             v = dict[@"volume_step"];
             if ([v respondsToSelector:@selector(doubleValue)]) {
                 double d = [v doubleValue];
@@ -858,6 +884,8 @@ static NSDictionary<NSString *, NSString *> *CPVNSanitizeStringDict(id raw, BOOL
         @"bundled_voices_count": @(bundledVoicesCount),
         @"voice_prompt_mode": [NSString stringWithUTF8String:cfg.voicePromptMode] ?: @"bundled_first",
         @"hud_enabled": @(cfg.hudEnabled),
+        @"floating_bubble_enabled": @(cfg.floatingBubbleEnabled),
+        @"split_dashboard_nav_delay_sec": @(cfg.splitDashboardNavDelaySec),
         @"intercept_carplay_btn5": @(cfg.interceptCarPlayBtn5),
         @"carplay_startup_grace_sec": @(cfg.carPlayStartupGraceSec),
         @"ytm_route_mode": [NSString stringWithUTF8String:cfg.ytmRouteMode] ?: @"ytm_inprocess",
@@ -1606,6 +1634,117 @@ static NSDictionary<NSString *, NSString *> *CPVNSanitizeStringDict(id raw, BOOL
     }
     CPVNAppendLog(@"carplay_gohome ok=0 reason=timeout");
     return @{ @"ok": @NO, @"via": @"carplay", @"reason": @"timeout" };
+}
+
+- (void)cancelPendingSplitDashboardReturn {
+    @synchronized (self) {
+        self.splitDashTimerGen += 1ULL;
+    }
+}
+
+- (void)scheduleSplitDashboardReturnAfterNavWithDelay:(double)delaySec {
+    double clamped = isfinite(delaySec) ? delaySec : 2.2;
+    if (clamped < 0.8) clamped = 0.8;
+    if (clamped > 6.0) clamped = 6.0;
+    uint64_t gen = 0;
+    @synchronized (self) {
+        self.splitDashTimerGen += 1ULL;
+        gen = self.splitDashTimerGen;
+    }
+    CPVNAppendLog([NSString stringWithFormat:@"carplay_godashboard scheduled delay=%.2f gen=%llu",
+                   clamped, (unsigned long long)gen]);
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(clamped * (double)NSEC_PER_SEC)),
+                   dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+                       @autoreleasepool {
+                           __strong typeof(weakSelf) s = weakSelf;
+                           if (!s) return;
+                           BOOL stillCurrent = NO;
+                           @synchronized (s) {
+                               stillCurrent = (s.splitDashTimerGen == gen);
+                           }
+                           if (!stillCurrent) {
+                               CPVNAppendLog([NSString stringWithFormat:@"carplay_godashboard cancelled gen=%llu",
+                                              (unsigned long long)gen]);
+                               return;
+                           }
+                           NSDictionary *res = [s requestCarPlayGoDashboard];
+                           BOOL ok = [res[@"ok"] boolValue];
+                           id codeObj = res[@"code"];
+                           NSString *reason = [res[@"reason"] isKindOfClass:[NSString class]] ? (NSString *)res[@"reason"] : @"?";
+                           CPVNAppendLog([NSString stringWithFormat:@"carplay_godashboard ok=%d code=%@ reason=%@ delay=%.2f",
+                                          ok ? 1 : 0, codeObj ?: @"-", reason, clamped]);
+                       }
+                   });
+}
+
+- (NSDictionary<NSString *, id> *)requestCarPlayGoDashboard {
+    uint64_t seq = 0;
+    int ackTok = NOTIFY_TOKEN_INVALID;
+    @synchronized (self) {
+        self.openURLSeq = (self.openURLSeq + 1ULL) & 0x3FFFFFFFFFFFFFFFULL;
+        if (self.openURLSeq == 0ULL) {
+            self.openURLSeq = 1ULL;
+        }
+        seq = self.openURLSeq;
+        if (self.carPlayGoDashboardAckToken == NOTIFY_TOKEN_INVALID) {
+            int tok = NOTIFY_TOKEN_INVALID;
+            if (notify_register_check(CPVNNotifyCarPlayGoDashboardAck, &tok) == NOTIFY_STATUS_OK) {
+                self.carPlayGoDashboardAckToken = tok;
+            }
+        }
+        ackTok = self.carPlayGoDashboardAckToken;
+    }
+    if (ackTok == NOTIFY_TOKEN_INVALID) {
+        return @{ @"ok": @NO, @"reason": @"ack_register_failed", @"code": @0 };
+    }
+
+    NSString *payload = [NSString stringWithFormat:@"%llu\n", (unsigned long long)seq];
+    NSData *bytes = [payload dataUsingEncoding:NSUTF8StringEncoding];
+    NSString *tmpPath = [NSString stringWithFormat:@"/var/jb/tmp/.carplay-vn-voice-carplay-godashboard.%d.tmp", (int)getpid()];
+    const char *cTmp = tmpPath.fileSystemRepresentation;
+    const char *cDst = CPVNCarPlayGoDashboardPath.fileSystemRepresentation;
+    int fd = open(cTmp, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0644);
+    if (fd < 0) {
+        return @{ @"ok": @NO, @"reason": @"open_tmp_failed", @"code": @0 };
+    }
+    ssize_t written = write(fd, bytes.bytes, bytes.length);
+    close(fd);
+    if (written != (ssize_t)bytes.length) {
+        (void)unlink(cTmp);
+        return @{ @"ok": @NO, @"reason": @"write_failed", @"code": @0 };
+    }
+    (void)chmod(cTmp, 0644);
+    if (rename(cTmp, cDst) != 0) {
+        (void)unlink(cTmp);
+        return @{ @"ok": @NO, @"reason": @"rename_failed", @"code": @0 };
+    }
+
+    uint32_t postRc = notify_post(CPVNNotifyCarPlayGoDashboard);
+    if (postRc != NOTIFY_STATUS_OK) {
+        return @{ @"ok": @NO, @"reason": @"notify_post_failed", @"rc": @(postRc), @"code": @0 };
+    }
+
+    double deadline = CPVNMonotonicSeconds() + 0.65;
+    while (CPVNMonotonicSeconds() < deadline) {
+        usleep(25000);
+        uint64_t ackState = 0;
+        if (notify_get_state(ackTok, &ackState) == NOTIFY_STATUS_OK && (ackState >> 2) == seq) {
+            uint64_t code = ackState & 0x3ULL;
+            if (code == 1ULL) {
+                CPVNAppendLog(@"carplay_godashboard ack ok=1 code=1");
+                return @{ @"ok": @YES, @"via": @"carplay", @"reason": @"ok", @"code": @1 };
+            }
+            if (code == 2ULL) {
+                CPVNAppendLog(@"carplay_godashboard ack ok=1 code=2 reason=already_dashboard");
+                return @{ @"ok": @YES, @"via": @"carplay", @"reason": @"already_dashboard", @"code": @2 };
+            }
+            CPVNAppendLog([NSString stringWithFormat:@"carplay_godashboard ack ok=0 reason=failed code=%llu", (unsigned long long)code]);
+            return @{ @"ok": @NO, @"via": @"carplay", @"reason": @"failed", @"code": @(code) };
+        }
+    }
+    CPVNAppendLog(@"carplay_godashboard ack ok=0 reason=timeout");
+    return @{ @"ok": @NO, @"via": @"carplay", @"reason": @"timeout", @"code": @0 };
 }
 
 - (NSDictionary<NSString *, id> *)applyVolumeIntent:(cpvn_intent_t)intent
@@ -2970,6 +3109,14 @@ static void CPVNErrorHudAndVoice(NSString *reason, NSString **outHudTitle, NSStr
             res[@"dispatch"] = disp ?: @{};
             if (!dispOk) {
                 res[@"reason"] = [disp[@"reason"] isKindOfClass:[NSString class]] ? disp[@"reason"] : @"dispatch_failed";
+            } else if (intent == CPVN_INTENT_NAVIGATE) {
+                NSString *dispMethod = [disp[@"method"] isKindOfClass:[NSString class]] ? (NSString *)disp[@"method"] : @"";
+                if ([dispMethod isEqualToString:@"carplay_dashboard"]) {
+                    CPVNConfig navCfg = [self loadConfig];
+                    if (navCfg.keepSplitDashboard) {
+                        [self scheduleSplitDashboardReturnAfterNavWithDelay:navCfg.splitDashboardNavDelaySec];
+                    }
+                }
             }
             return;
         }
@@ -3709,6 +3856,7 @@ static void CPVNErrorHudAndVoice(NSString *reason, NSString **outHudTitle, NSStr
                 return;
             }
             CPVNAppendLog(@"trigger_cancel active=1");
+            [self cancelPendingSplitDashboardReturn];
             self.sessionSeq += 1;
             [self teardownLockedCancelTask:YES];
             [self emitHudPhase:@"hide" title:@"" subtitle:@"" intent:@"NONE" level:0.0 autoHideMs:0 force:YES];
@@ -3720,6 +3868,7 @@ static void CPVNErrorHudAndVoice(NSString *reason, NSString **outHudTitle, NSStr
             return;
         }
 
+        [self cancelPendingSplitDashboardReturn];
         self.hasTriggered = YES;
         self.lastTriggerMono = arrivalMono;
         self.sessionStartMono = arrivalMono;
@@ -3763,6 +3912,7 @@ static void CPVNErrorHudAndVoice(NSString *reason, NSString **outHudTitle, NSStr
 }
 
 - (void)handleCancelWithReason:(NSString *)reason {
+    [self cancelPendingSplitDashboardReturn];
     dispatch_async(self.workQueue, ^{
         if (self.state == CPVNVoiceStateIdle) {
             return;
@@ -3776,6 +3926,7 @@ static void CPVNErrorHudAndVoice(NSString *reason, NSString **outHudTitle, NSStr
 }
 
 - (void)shutdownForSignal:(int)sig {
+    [self cancelPendingSplitDashboardReturn];
     dispatch_sync(self.workQueue, ^{
         CPVNAppendLog([NSString stringWithFormat:@"daemon_shutdown sig=%d", sig]);
         self.sessionSeq += 1;

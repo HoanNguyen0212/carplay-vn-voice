@@ -39,6 +39,7 @@ static void CPVNPrintUsage(const char *argv0) {
             "  test-openurl <url>   Dispatch allowlisted URL (route-mode aware)\n"
             "  hud-test [phase] [title] [subtitle]  Emit CarPlay HUD test overlay\n"
             "  dump-carplay         Dump CarPlay dashboard apps & CarBridge diagnostics JSON\n"
+            "  godashboard          Jump CarPlay back to Split-Screen Dashboard\n"
             "  dry-run <utterance>  Parse intent & resolve URL without launching\n"
             "  exec [--dry-run] <utterance>  Parse and execute intent (or dry-run)\n"
             "  trigger              Post %s\n"
@@ -166,6 +167,11 @@ int main(int argc, const char *argv[]) {
         }
         if (strcmp(cmd, "dump-carplay") == 0) {
             NSDictionary *res = [engine dumpCarPlayApps];
+            CPVNPrintJSON(res);
+            return [res[@"ok"] boolValue] ? 0 : 1;
+        }
+        if (strcmp(cmd, "godashboard") == 0) {
+            NSDictionary *res = [engine requestCarPlayGoDashboard];
             CPVNPrintJSON(res);
             return [res[@"ok"] boolValue] ? 0 : 1;
         }

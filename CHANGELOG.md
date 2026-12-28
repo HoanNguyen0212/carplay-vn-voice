@@ -2,6 +2,21 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.5.0] - 2026-12-28
+
+### Added
+- **Floating Voice Bubble — Option 2: Aero Mic Glass (`tweak/CarPlayVNVoiceProbe.m`):**
+  - Added a `50×50 pt` smoked Apple CarPlay glass floating bubble (`CPVNBubbleWindow` + `CPVNBubbleController`) with translucent frosted silver rim, crisp white `mic.fill` glyph (vector fallback included), and top glass specular sheen.
+  - Supports full visual state transitions synced with the daemon HUD stream: **Idle** (dims to `50%` alpha after `4.0 s`), **Listening** (Soul Red `#D91E36` / Cyan `#00D4FF` dual-color glow ring, flanking reactive soundwave arcs, Soul Red LED dot), **Processing** (rotating amber/silver perimeter arcs), **Result** (`#22C55E`), and **Error** (`#F97316`).
+  - Touch-only hit-testing outside the `50×50 pt` circle passes 100% through to CarPlay maps/cards/dock; `_canBecomeKeyWindow = NO` and `canBecomeFocused = NO` prevent trapping the Mazda CX-5 rotary commander.
+  - Gestures: **Tap** starts voice control (or cancels immediately via `com.hoan.carplayvnvoice.cancel` when already listening), **Pan/Drag** clamps inside `statusBarInsets`-safe usable bounds (LHD/RHD aware), magnetically snaps to left/right edge on release, and persists `{edge, y_frac}` atomically (`com.hoan.carplayvnvoice.bubble.json` with `/var/jb/tmp` fallback), **Long-press (`0.65 s`)** triggers safe return to Split-Screen Dashboard.
+  - Controlled via `floating_bubble_enabled` (default `YES`) and logged in `INIT ... bubble=%d`, `BUBBLE_READY`, `BUBBLE_TAP`, `BUBBLE_SNAP`, and `BUBBLE_LONGPRESS`.
+- **Safe Auto-Return to Split-Screen Dashboard (`daemon/CPVNVoiceEngine.{h,m}`, `daemon/main.m`, `tweak/CarPlayVNVoiceProbe.m`):**
+  - Added `carplay_godashboard` Darwin-notify bridge (`com.hoan.carplayvnvoice.carplay_godashboard` + `.ack`, atomic `O_NOFOLLOW`) and `carplay-vn-voice-ctl godashboard` CLI command.
+  - Added guarded `cpvn_execute_go_dashboard()` that checks `activeApplication`, `rootViewController`/`homeViewController` state, `isShowingDashboard`, and `currentPageIndex` via runtime type-checked `objc_msgSend` (`respondsToSelector:` + `@try/@catch`), returns `code=2` (`already_dashboard`) without toggling when already on Split Dashboard, prefers explicit non-toggling dashboard/page-0 selectors, refuses blind toggling from an icon grid without a direct API, and falls back to `takeScreenForClient:` + `CAREvent(type=1)` only when appropriate.
+  - Automatically schedules `carplay_godashboard` after successful `NAVIGATE` dispatch via `carplay_dashboard` when `keep_split_dashboard` is `YES` (delay `split_dashboard_nav_delay_sec`, default `2.2 s`, clamped `0.8..6.0 s`); cancels pending timer on new trigger, cancel, or daemon shutdown.
+  - Exposed `floating_bubble_enabled` and `split_dashboard_nav_delay_sec` in config, `status`, and `probe` JSON.
+
 ## [0.4.2] - 2026-12-28
 
 ### Added
