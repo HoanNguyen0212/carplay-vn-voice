@@ -1246,6 +1246,54 @@ static void test_v042_genre_mix_and_multi_video_ids(void) {
     }
 }
 
+static void test_v051_natural_music_phrases(void) {
+    /* Natural Vietnamese music requests must parse to PLAY_YTMUSIC with clean queries */
+    check_parse("bật nhạc remix", CPVN_INTENT_PLAY_YTMUSIC, "nhạc remix", "v051 bat nhac remix");
+    check_parse("mở nhạc remix", CPVN_INTENT_PLAY_YTMUSIC, "nhạc remix", "v051 mo nhac remix");
+    check_parse("phát nhạc trữ tình", CPVN_INTENT_PLAY_YTMUSIC, "nhạc trữ tình", "v051 phat nhac tru tinh");
+    check_parse("nghe nhạc bolero", CPVN_INTENT_PLAY_YTMUSIC, "nhạc bolero", "v051 nghe nhac bolero");
+    check_parse("đổi sang nhạc bolero", CPVN_INTENT_PLAY_YTMUSIC, "nhạc bolero", "v051 doi sang nhac bolero");
+    check_parse("chuyển sang nhạc trẻ", CPVN_INTENT_PLAY_YTMUSIC, "nhạc trẻ", "v051 chuyen sang nhac tre");
+    check_parse("chuyển qua nhạc trữ tình", CPVN_INTENT_PLAY_YTMUSIC, "nhạc trữ tình", "v051 chuyen qua nhac tru tinh");
+    check_parse("đổi qua nhạc remix", CPVN_INTENT_PLAY_YTMUSIC, "nhạc remix", "v051 doi qua nhac remix");
+    check_parse("chuyển nhạc remix", CPVN_INTENT_PLAY_YTMUSIC, "nhạc remix", "v051 chuyen nhac remix");
+    check_parse("đổi nhạc trữ tình", CPVN_INTENT_PLAY_YTMUSIC, "nhạc trữ tình", "v051 doi nhac tru tinh");
+    check_parse("bật bài Cắt đôi nỗi sầu", CPVN_INTENT_PLAY_YTMUSIC, "Cắt đôi nỗi sầu", "v051 bat bai song");
+    check_parse("chuyển sang bài Cắt đôi nỗi sầu", CPVN_INTENT_PLAY_YTMUSIC, "Cắt đôi nỗi sầu", "v051 chuyen sang bai song");
+    check_parse("đổi sang bài Nơi này có anh", CPVN_INTENT_PLAY_YTMUSIC, "Nơi này có anh", "v051 doi sang bai song");
+    check_parse("chơi nhạc remix", CPVN_INTENT_PLAY_YTMUSIC, "nhạc remix", "v051 choi nhac remix");
+    check_parse("chơi bài Cắt đôi nỗi sầu", CPVN_INTENT_PLAY_YTMUSIC, "Cắt đôi nỗi sầu", "v051 choi bai song");
+    check_parse("kiếm nhạc remix", CPVN_INTENT_PLAY_YTMUSIC, "nhạc remix", "v051 kiem nhac remix");
+    check_parse("sang nhạc remix", CPVN_INTENT_PLAY_YTMUSIC, "nhạc remix", "v051 sang nhac remix");
+    check_parse("qua nhạc remix", CPVN_INTENT_PLAY_YTMUSIC, "nhạc remix", "v051 qua nhac remix");
+
+    /* Bare playback resume phrases must stay MEDIA_PLAY */
+    check_parse("bật nhạc", CPVN_INTENT_MEDIA_PLAY, "", "v051 bare bat nhac");
+    check_parse("mở nhạc", CPVN_INTENT_MEDIA_PLAY, "", "v051 bare mo nhac");
+    check_parse("phát nhạc", CPVN_INTENT_MEDIA_PLAY, "", "v051 bare phat nhac");
+    check_parse("nghe nhạc", CPVN_INTENT_MEDIA_PLAY, "", "v051 bare nghe nhac");
+    check_parse("bật nhạc đi", CPVN_INTENT_MEDIA_PLAY, "", "v051 bare bat nhac di");
+    check_parse("mở nhạc đi", CPVN_INTENT_MEDIA_PLAY, "", "v051 bare mo nhac di");
+    check_parse("phát nhạc đi", CPVN_INTENT_MEDIA_PLAY, "", "v051 bare phat nhac di");
+    check_parse("bật nhạc lên", CPVN_INTENT_MEDIA_PLAY, "", "v051 bat nhac len");
+    check_parse("mở nhạc lên", CPVN_INTENT_MEDIA_PLAY, "", "v051 mo nhac len");
+    check_parse("phát nhạc lên", CPVN_INTENT_MEDIA_PLAY, "", "v051 phat nhac len");
+    check_parse("tiếp tục phát", CPVN_INTENT_MEDIA_PLAY, "", "v051 tiep tuc phat");
+
+    /* Next-track phrases */
+    check_parse("đổi bài khác", CPVN_INTENT_MEDIA_NEXT, "", "v051 doi bai khac");
+    check_parse("chuyển bài khác", CPVN_INTENT_MEDIA_NEXT, "", "v051 chuyen bai khac");
+    check_parse("chuyển sang bài khác", CPVN_INTENT_MEDIA_NEXT, "", "v051 chuyen sang bai khac");
+    check_parse("đổi sang bài khác", CPVN_INTENT_MEDIA_NEXT, "", "v051 doi sang bai khac");
+
+    /* Genre-mix classification sanity check */
+    ASSERT_INT_EQ(cpvn_is_genre_mix_query("nhạc remix"), 1, "v051 remix genre mix");
+    ASSERT_INT_EQ(cpvn_is_genre_mix_query("nhạc trữ tình"), 1, "v051 tru tinh genre mix");
+    ASSERT_INT_EQ(cpvn_is_genre_mix_query("nhạc bolero"), 1, "v051 bolero genre mix");
+    ASSERT_INT_EQ(cpvn_is_genre_mix_query("nhạc trẻ"), 1, "v051 nhac tre genre mix");
+    ASSERT_INT_EQ(cpvn_is_genre_mix_query("Cắt đôi nỗi sầu"), 0, "v051 specific song not genre mix");
+}
+
 int main(void) {
     test_navigation_intents();
     test_nav_stop_intents();
@@ -1269,6 +1317,7 @@ int main(void) {
     test_v040_negative_phone_calls();
     test_v041_ytm_ipc();
     test_v042_genre_mix_and_multi_video_ids();
+    test_v051_natural_music_phrases();
 
     if (g_tests_failed > 0) {
         fprintf(stderr, "FAILED: %d/%d assertions failed\n", g_tests_failed, g_tests_run);

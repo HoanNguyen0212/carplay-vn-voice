@@ -22,9 +22,10 @@
 #define M_PI 3.14159265358979323846
 #endif
 
-NSString *const CPVNVersionString = @"0.5.0";
+NSString *const CPVNVersionString = @"0.5.1";
 NSString *const CPVNPrefsPath = @"/var/jb/var/mobile/Library/Preferences/com.hoan.carplayvnvoice.plist";
 NSString *const CPVNStatePath = @"/var/jb/tmp/carplay-vn-voice-state.json";
+NSString *const CPVNRecentYTMPath = @"/var/jb/tmp/carplay-vn-voice-recent-ytm.json";
 NSString *const CPVNLogPath = @"/var/jb/tmp/carplay-vn-voice-daemon.log";
 static NSString *const CPVNLogOldPath = @"/var/jb/tmp/carplay-vn-voice-daemon.log.1";
 NSString *const CPVNOpenURLPath = @"/var/jb/tmp/carplay-vn-voice-openurl.txt";
@@ -224,6 +225,7 @@ CPVNConfig CPVNDefaultConfig(void) {
     cfg.carBridgePortalBundleID[0] = '\0';
     cfg.ytmOpenCarBridgePortal = YES;
     cfg.keepSplitDashboard = YES;
+    cfg.navReturnToSplitDashboard = NO;
     cfg.splitDashboardNavDelaySec = 2.2;
     cfg.volumeStep = 0.15;
     return cfg;
@@ -250,6 +252,7 @@ NSDictionary<NSString *, id> *CPVNConfigToDict(const CPVNConfig *cfg) {
         @"carbridge_portal_bundle_id": [NSString stringWithUTF8String:cfg->carBridgePortalBundleID] ?: @"",
         @"ytm_open_carbridge_portal": @(cfg->ytmOpenCarBridgePortal),
         @"keep_split_dashboard": @(cfg->keepSplitDashboard),
+        @"nav_return_to_split_dashboard": @(cfg->navReturnToSplitDashboard),
         @"split_dashboard_nav_delay_sec": @(cfg->splitDashboardNavDelaySec),
         @"volume_step": @(cfg->volumeStep)
     };
@@ -544,6 +547,7 @@ typedef NS_ENUM(NSInteger, CPVNVoiceState) {
         if (_ytmSeq == 0) _ytmSeq = 1;
         _recentYTMByQuery = [NSMutableDictionary dictionary];
         _recentYTMQueryOrder = [NSMutableArray array];
+        [self loadRecentYTMLocked];
         _lastNonZeroVolume = 0.5f;
         _sttReplacements = @{};
         _placeAliases = @{};
@@ -737,6 +741,8 @@ static NSDictionary<NSString *, NSString *> *CPVNSanitizeStringDict(id raw, BOOL
             if ([v respondsToSelector:@selector(boolValue)]) cfg.ytmOpenCarBridgePortal = [v boolValue];
             v = dict[@"keep_split_dashboard"];
             if ([v respondsToSelector:@selector(boolValue)]) cfg.keepSplitDashboard = [v boolValue];
+            v = dict[@"nav_return_to_split_dashboard"];
+            if ([v respondsToSelector:@selector(boolValue)]) cfg.navReturnToSplitDashboard = [v boolValue];
             v = dict[@"split_dashboard_nav_delay_sec"];
             if ([v respondsToSelector:@selector(doubleValue)]) {
                 double d = [v doubleValue];
@@ -783,6 +789,14 @@ static NSDictionary<NSString *, NSString *> *CPVNSanitizeStringDict(id raw, BOOL
         case CPVNVoiceStateProcessing: return @"processing";
     }
     return @"unknown";
+}
+
+- (void)markDaemonStarted {
+    [self writeStateJSONWithStatus:@"daemon_started"
+                            intent:@"NONE"
+                   transcriptBytes:0
+                         latencyMs:0
+                            detail:CPVNVersionString];
 }
 
 - (void)writeStateJSONWithStatus:(NSString *)status
@@ -885,6 +899,8 @@ static NSDictionary<NSString *, NSString *> *CPVNSanitizeStringDict(id raw, BOOL
         @"voice_prompt_mode": [NSString stringWithUTF8String:cfg.voicePromptMode] ?: @"bundled_first",
         @"hud_enabled": @(cfg.hudEnabled),
         @"floating_bubble_enabled": @(cfg.floatingBubbleEnabled),
+        @"keep_split_dashboard": @(cfg.keepSplitDashboard),
+        @"nav_return_to_split_dashboard": @(cfg.navReturnToSplitDashboard),
         @"split_dashboard_nav_delay_sec": @(cfg.splitDashboardNavDelaySec),
         @"intercept_carplay_btn5": @(cfg.interceptCarPlayBtn5),
         @"carplay_startup_grace_sec": @(cfg.carPlayStartupGraceSec),
@@ -1157,9 +1173,110 @@ static NSDictionary<NSString *, NSString *> *CPVNSanitizeStringDict(id raw, BOOL
     return ids.firstObject;
 }
 
+- (void)loadRecentYTMLocked {
+    NSData *data = [NSData dataWithContentsOfFile:CPVNRecentYTMPath];
+    if (!data || data.length == 0) {
+        return;
+    }
+    NSError *err = nil;
+    id obj = [NSJSONSerialization JSONObjectWithData:data options:0 error:&err];
+    if (err || ![obj isKindOfClass:[NSDictionary class]]) {
+        return;
+    }
+    NSDictionary *dict = (NSDictionary *)obj;
+    NSMutableDictionary<NSString *, NSMutableArray<NSString *> *> *byQuery = [NSMutableDictionary dictionary];
+    NSMutableArray<NSString *> *order = [NSMutableArray array];
+    id rawByQuery = dict[@"by_query"];
+    if ([rawByQuery isKindOfClass:[NSDictionary class]]) {
+        NSDictionary *src = (NSDictionary *)rawByQuery;
+        for (id k in src) {
+            if (![k isKindOfClass:[NSString class]]) continue;
+            NSString *key = (NSString *)k;
+            id arrObj = src[k];
+            if (![arrObj isKindOfClass:[NSArray class]]) continue;
+            NSMutableArray<NSString *> *clean = [NSMutableArray array];
+            for (id item in (NSArray *)arrObj) {
+                if ([item isKindOfClass:[NSString class]]) {
+                    NSString *vid = (NSString *)item;
+                    if (vid.length == CPVN_YTM_VIDEO_ID_LEN && cpvn_ytm_is_valid_video_id(vid.UTF8String)) {
+                        [clean addObject:vid];
+                    }
+                }
+            }
+            while (clean.count > 8u) {
+                [clean removeObjectAtIndex:0];
+            }
+            if (clean.count > 0) {
+                byQuery[key] = clean;
+            }
+        }
+    }
+    id rawOrder = dict[@"order"];
+    if ([rawOrder isKindOfClass:[NSArray class]]) {
+        for (id k in (NSArray *)rawOrder) {
+            if ([k isKindOfClass:[NSString class]] && byQuery[(NSString *)k] != nil) {
+                [order removeObject:(NSString *)k];
+                [order addObject:(NSString *)k];
+            }
+        }
+    }
+    for (NSString *k in byQuery) {
+        if (![order containsObject:k]) {
+            [order addObject:k];
+        }
+    }
+    while (order.count > 32u) {
+        NSString *evict = order.firstObject;
+        [order removeObjectAtIndex:0];
+        if (evict) {
+            [byQuery removeObjectForKey:evict];
+        }
+    }
+    self.recentYTMByQuery = byQuery;
+    self.recentYTMQueryOrder = order;
+}
+
+- (void)saveRecentYTMLocked {
+    NSMutableDictionary<NSString *, NSArray<NSString *> *> *byQueryCopy = [NSMutableDictionary dictionary];
+    for (NSString *k in self.recentYTMByQuery) {
+        NSArray<NSString *> *arr = self.recentYTMByQuery[k];
+        if (arr.count > 0) {
+            byQueryCopy[k] = [arr copy];
+        }
+    }
+    NSDictionary<NSString *, id> *payload = @{
+        @"version": @1,
+        @"updated_at": CPVNISOTimestampNow(),
+        @"order": self.recentYTMQueryOrder ? [self.recentYTMQueryOrder copy] : @[],
+        @"by_query": byQueryCopy
+    };
+    if (![NSJSONSerialization isValidJSONObject:payload]) {
+        return;
+    }
+    NSError *err = nil;
+    NSData *data = [NSJSONSerialization dataWithJSONObject:payload options:0 error:&err];
+    if (!data || err) {
+        return;
+    }
+    NSString *tmpPath = [NSString stringWithFormat:@"/var/jb/tmp/.carplay-vn-voice-recent-ytm.%d.tmp", (int)getpid()];
+    const char *cTmp = tmpPath.fileSystemRepresentation;
+    const char *cDst = CPVNRecentYTMPath.fileSystemRepresentation;
+    int fd = open(cTmp, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0644);
+    if (fd >= 0) {
+        ssize_t n = write(fd, data.bytes, data.length);
+        close(fd);
+        if (n == (ssize_t)data.length) {
+            (void)chmod(cTmp, 0644);
+            (void)rename(cTmp, cDst);
+        } else {
+            (void)unlink(cTmp);
+        }
+    }
+}
+
 - (nullable NSString *)pickRotatedVideoIdFromCandidates:(NSArray<NSString *> *)candidates
                                                queryKey:(NSString *)queryKey
-                                         outPickedIndex:(NSUInteger *)outPickedIndex {
+                                         outPickedIndex:(nullable NSUInteger *)outPickedIndex {
     if (outPickedIndex) {
         *outPickedIndex = 0;
     }
@@ -1173,6 +1290,7 @@ static NSDictionary<NSString *, NSString *> *CPVNSanitizeStringDict(id raw, BOOL
     static const NSUInteger kMaxRecentPerQuery = 8u;
     static const NSUInteger kMaxTrackedQueries = 32u;
     @synchronized (self) {
+        [self loadRecentYTMLocked];
         if (!self.recentYTMByQuery) {
             self.recentYTMByQuery = [NSMutableDictionary dictionary];
         }
@@ -1225,6 +1343,7 @@ static NSDictionary<NSString *, NSString *> *CPVNSanitizeStringDict(id raw, BOOL
                 [self.recentYTMByQuery removeObjectForKey:evict];
             }
         }
+        [self saveRecentYTMLocked];
         if (outPickedIndex) {
             *outPickedIndex = pickedIdx;
         }
@@ -2917,14 +3036,17 @@ static void CPVNErrorHudAndVoice(NSString *reason, NSString **outHudTitle, NSStr
             BOOL hasVndYtm = CPVNCanOpenSchemeViaWorkspace(@"vnd.youtube.music");
             int useVndYtm = (!hasYtm && hasVndYtm) ? 1 : 0;
             char urlBuf[256];
-            if (cpvn_build_ytm_applink_url(videoId.UTF8String, useVndYtm, 1, urlBuf, sizeof(urlBuf)) <= 0) {
+            int buildRc = useVndYtm
+                ? cpvn_build_ytm_applink_url(videoId.UTF8String, 1, 0, urlBuf, sizeof(urlBuf))
+                : cpvn_build_ytm_watch_url(videoId.UTF8String, urlBuf, sizeof(urlBuf));
+            if (buildRc <= 0) {
                 res[@"ok"] = @NO;
                 res[@"reason"] = @"ytm_url_build_failed";
                 return res;
             }
             NSString *schemeStr = useVndYtm ? @"vnd.youtube.music" : @"youtubemusic";
             NSString *urlStr = [NSString stringWithUTF8String:urlBuf];
-            CPVNAppendLog([NSString stringWithFormat:@"ytm_resolved video_id=%@ scheme=%@ radio=1 genre_mix=%d pool_count=%lu picked_idx=%lu prefer_ytm=%d",
+            CPVNAppendLog([NSString stringWithFormat:@"ytm_resolved video_id=%@ scheme=%@ radio=0 genre_mix=%d pool_count=%lu picked_idx=%lu prefer_ytm=%d",
                            videoId, schemeStr, isGenreMix ? 1 : 0, (unsigned long)candidates.count, (unsigned long)pickedIdx, useVndYtm ? 0 : 1]);
             res[@"video_id"] = videoId;
             res[@"prefer_ytm"] = @(useVndYtm == 0);
@@ -3113,7 +3235,7 @@ static void CPVNErrorHudAndVoice(NSString *reason, NSString **outHudTitle, NSStr
                 NSString *dispMethod = [disp[@"method"] isKindOfClass:[NSString class]] ? (NSString *)disp[@"method"] : @"";
                 if ([dispMethod isEqualToString:@"carplay_dashboard"]) {
                     CPVNConfig navCfg = [self loadConfig];
-                    if (navCfg.keepSplitDashboard) {
+                    if (navCfg.keepSplitDashboard && navCfg.navReturnToSplitDashboard) {
                         [self scheduleSplitDashboardReturnAfterNavWithDelay:navCfg.splitDashboardNavDelaySec];
                     }
                 }
@@ -3298,6 +3420,10 @@ static void CPVNErrorHudAndVoice(NSString *reason, NSString **outHudTitle, NSStr
 }
 
 - (void)deactivateAudioSessionLocked {
+    [self deactivateAudioSessionLockedNotifyOthers:YES];
+}
+
+- (void)deactivateAudioSessionLockedNotifyOthers:(BOOL)notifyOthers {
     if (self.audioPlayer) {
         @try {
             [self.audioPlayer stop];
@@ -3336,14 +3462,15 @@ static void CPVNErrorHudAndVoice(NSString *reason, NSString **outHudTitle, NSStr
         CPVNAppendLog([NSString stringWithFormat:@"audio_restore_cat_err code=%ld", (long)err.code]);
     }
     err = nil;
+    AVAudioSessionSetActiveOptions deactOpts = notifyOthers ? AVAudioSessionSetActiveOptionNotifyOthersOnDeactivation : 0;
     [session setActive:NO
-           withOptions:AVAudioSessionSetActiveOptionNotifyOthersOnDeactivation
+           withOptions:deactOpts
                  error:&err];
     if (err && err.code == 560030580 /* AVAudioSessionErrorCodeIsBusy */) {
         usleep(150000);
         err = nil;
         BOOL retryOk = [session setActive:NO
-                              withOptions:AVAudioSessionSetActiveOptionNotifyOthersOnDeactivation
+                              withOptions:deactOpts
                                     error:&err];
         if (retryOk && !err) {
             CPVNAppendLog(@"audio_deactivate_retry ok=1");
@@ -3448,11 +3575,15 @@ static void CPVNErrorHudAndVoice(NSString *reason, NSString **outHudTitle, NSStr
             self.audioPlayer = nil;
         }
         [self playVoiceConfirmationKey:voiceKey fallbackText:speakText config:&cfg maxWaitSec:2.8];
-        [self deactivateAudioSessionLocked];
+        BOOL switchingTrack = (parsedIntent == CPVN_INTENT_PLAY_YTMUSIC || parsedIntent == CPVN_INTENT_PLAY_YOUTUBE);
+        [self deactivateAudioSessionLockedNotifyOthers:!switchingTrack];
         usleep(80000);
         [self dispatchPreparedResult:execRes intent:parsedIntent];
         ok = [execRes[@"ok"] boolValue];
         if (!ok) {
+            if (switchingTrack) {
+                [self deactivateAudioSessionLockedNotifyOthers:YES];
+            }
             NSString *errReason = [execRes[@"reason"] isKindOfClass:[NSString class]] ? (NSString *)execRes[@"reason"] : @"exec_failed";
             NSString *errTitle = nil;
             NSString *errVoiceKey = nil;

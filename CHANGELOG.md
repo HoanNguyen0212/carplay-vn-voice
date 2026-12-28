@@ -2,6 +2,28 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.5.1] - 2026-12-28
+
+### Fixed
+- **YouTube Music in-process track switching (`tweak/CarPlayVNVoiceProbe.m`, `daemon/CPVNVoiceEngine.m`):**
+  - Switched primary URL when `prefer_ytm` is set (and daemon fallback URL) to plain `youtubemusic://music.youtube.com/watch?v=VIDEOID` without `&list=RDAMVM`, fixing the iOS 15.8.8 + YouTubeMusic 8.21.3 bug where `&list=RDAMVM` returned `ret=1` without changing the playing track.
+  - Added in-bridge cold-start retry (`1.2 s` non-blocking `dispatch_after`, protected by `gYTMInFlightSeq` so daemon `350 ms` re-posts do not overlap) when `application:openURL:options:` returns `NO` during app launch / empty `before_title`, avoiding premature full-screen fallback.
+  - Hardened `YTM_VERIFY` `changed` check: when `before_title` is non-empty, only non-empty **different** `after_title` counts as `changed=1` (never a `before_rate 0->1` resume of the same song); when `before_title` is empty, accept non-empty `after_title` or `after_rate > 0.5`.
+  - Removed the `primaryWasApplink` gate so unchanged playback after `1.8 s` always retries plain `youtubemusic://music.youtube.com/watch?v=VIDEOID` once, re-verifies after `1.0 s`, and invokes `MRMediaRemoteSendCommand(kMRPlay)` if still paused (`force_play`).
+  - Suppressed `AVAudioSessionSetActiveOptionNotifyOthersOnDeactivation` right before `PLAY_YTMUSIC`/`PLAY_YOUTUBE` dispatch (restoring with `YES` on dispatch failure or non-track-switching intents) so the old track does not resume right as the new track opens.
+  - Persisted `recentYTMByQuery` / `recentYTMQueryOrder` atomically to `/var/jb/tmp/carplay-vn-voice-recent-ytm.json` across daemon restarts and CLI `exec` invocations, and wrote `daemon_state` (`status=daemon_started`) immediately at daemon startup.
+- **Natural Vietnamese music NLU (`core/vn_voice_core.c`):**
+  - Added prefixes for `chuyển sang nhạc/bài/bản`, `đổi sang nhạc/bài/bản`, `chuyển qua`, `đổi qua`, `chuyển nhạc`, `đổi nhạc`, `sang nhạc`, `qua nhạc`, `chơi nhạc/bài/bài hát/ca khúc/bản nhạc`, `kiếm nhạc/bài/bài hát`.
+  - Added `chuyển/đổi sang/bài khác` to `MEDIA_NEXT`, and bare `mở nhạc` / `phát nhạc` / `nghe nhạc` plus `bật/mở/phát nhạc lên` to `MEDIA_PLAY` (so bare commands + `đi`/`lên` resume media while genre/song commands route to `PLAY_YTMUSIC` and song titles containing `đi` stay intact).
+- **iOS 15.8.8 CarPlay Dashboard detection (`tweak/CarPlayVNVoiceProbe.m`):**
+  - Recognized `activeBundleIdentifier == "com.apple.CarPlay.dashboard"` (with `page=100` or `pageType=1`) as already on Dashboard (`code=2`, `reason=already_dashboard`) without firing `CAREvent(type=1)` and accidentally toggling to Icon Grid (`page=101`).
+
+### Changed
+- **Navigation stays full-screen by default (`daemon/CPVNVoiceEngine.{h,m}`):**
+  - Added `nav_return_to_split_dashboard` (BOOL, default `NO`, exposed in config, `status`, and `probe` JSON). Auto-return to Split-Screen Dashboard after `NAVIGATE` now fires only when both `keep_split_dashboard` and `nav_return_to_split_dashboard` are `YES`, allowing drivers to tap Start / confirm route in Google Maps. Music playback still skips `carplay_focus` when `keep_split_dashboard` is `YES`.
+- **Compact Aero Mic Glass floating bubble — 2/3 diameter (`tweak/CarPlayVNVoiceProbe.m`):**
+  - Shrunk disc diameter from `50 pt` to `34 pt` inside a `44×44 pt` window (`5 pt` halo margin), cleanly scaling the `CAShapeLayer` microphone vector, rim (`1.05 pt`), inner highlight arc, Soul Red halo, Cyan/Red soundwave arcs, amber spinner, and status dot (`BUBBLE_ATTACH` reports `win=44x44 disc=34`).
+
 ## [0.5.0] - 2026-12-28
 
 ### Added

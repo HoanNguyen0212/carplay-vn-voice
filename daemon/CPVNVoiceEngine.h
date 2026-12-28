@@ -57,6 +57,7 @@ typedef struct {
     char carBridgePortalBundleID[128];
     BOOL ytmOpenCarBridgePortal;
     BOOL keepSplitDashboard;
+    BOOL navReturnToSplitDashboard;
     double splitDashboardNavDelaySec;
     double volumeStep;
 } CPVNConfig;
@@ -80,6 +81,7 @@ FOUNDATION_EXPORT NSDictionary<NSString *, id> *CPVNConfigToDict(const CPVNConfi
 - (NSDictionary<NSString *, id> *)dumpCarPlayApps;
 - (NSDictionary<NSString *, id> *)requestCarPlayGoHome;
 - (NSDictionary<NSString *, id> *)requestCarPlayGoDashboard;
+- (void)markDaemonStarted;
 
 - (void)handleTrigger;
 - (void)handleTriggerAtMono:(double)arrivalMono;

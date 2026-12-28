@@ -115,6 +115,7 @@ static int CPVNRunDaemon(CPVNVoiceEngine *engine) {
     });
 
     CPVNAppendLog([NSString stringWithFormat:@"daemon_ready trigger_rc=%u cancel_rc=%u", rcTrig, rcCancel]);
+    [engine markDaemonStarted];
     [[NSRunLoop mainRunLoop] run];
     return 0;
 }

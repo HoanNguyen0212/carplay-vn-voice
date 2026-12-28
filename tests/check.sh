@@ -149,7 +149,7 @@ if hits:
 print(f"  OK: scanned {len(rel_files)} files, 0 findings")
 PY
 
-echo "[6/6] Checking v0.5.0 floating bubble, godashboard & safety invariants..."
+echo "[6/6] Checking v0.5.1 bubble, nav return, YTM plain-primary, godashboard & safety invariants..."
 python3 - "$ROOT_DIR" <<'PY'
 import os
 import re
@@ -163,8 +163,9 @@ main_m = open(os.path.join(root, "daemon/main.m"), "r", encoding="utf-8").read()
 
 for needle in (
     "CPVNBubbleWindow",
-    "kCPVNBubbleWinSize = 58.0",
-    "kCPVNBubbleSize = 50.0",
+    "kCPVNBubbleWinSize = 44.0",
+    "kCPVNBubbleSize = 34.0",
+    "kCPVNBubbleInset = 5.0",
     "- 2.0;",
     "Aero Mic Glass",
     "UIBlurEffectStyleSystemUltraThinMaterialDark",
@@ -174,16 +175,33 @@ for needle in (
     "y_ratio",
     "CARPLAY_GODASH",
     "_onDashboardPage",
+    "com.apple.CarPlay.dashboard",
+    "YTM_COLD_RETRY_WAIT",
+    "gYTMInFlightSeq",
+    "if (preferYTM || !radio)",
 ):
     assert needle in tweak, f"Missing in tweak/CarPlayVNVoiceProbe.m: {needle}"
+assert "primaryWasApplink" not in tweak, "Stale primaryWasApplink gate still present in tweak"
+assert "valueForKey" not in tweak, "Forbidden valueForKey in tweak/CarPlayVNVoiceProbe.m"
 
-for needle in ("floatingBubbleEnabled", "splitDashboardNavDelaySec", "requestCarPlayGoDashboard"):
+for needle in ("floatingBubbleEnabled", "navReturnToSplitDashboard", "splitDashboardNavDelaySec", "requestCarPlayGoDashboard", "markDaemonStarted"):
     assert needle in engine_h, f"Missing in daemon/CPVNVoiceEngine.h: {needle}"
 
-for needle in ("floating_bubble_enabled", "split_dashboard_nav_delay_sec", "carplay_godashboard"):
+for needle in (
+    "floating_bubble_enabled",
+    "nav_return_to_split_dashboard",
+    "cfg.navReturnToSplitDashboard = NO;",
+    "navCfg.keepSplitDashboard && navCfg.navReturnToSplitDashboard",
+    "split_dashboard_nav_delay_sec",
+    "carplay_godashboard",
+    "carplay-vn-voice-recent-ytm.json",
+    "daemon_started",
+    "deactivateAudioSessionLockedNotifyOthers:",
+):
     assert needle in engine_m, f"Missing in daemon/CPVNVoiceEngine.m: {needle}"
 
 assert '"godashboard"' in main_m, "Missing godashboard CLI in daemon/main.m"
+assert "markDaemonStarted" in main_m, "Missing markDaemonStarted in daemon/main.m"
 
 # Safety rule: ZERO tel:// or INTENT_CALL in core/ and daemon/
 for sub in ("core", "daemon"):
@@ -195,7 +213,7 @@ for sub in ("core", "daemon"):
             assert "tel://" not in txt, f"Forbidden tel:// in {sub}/{fn}"
             assert "INTENT_CALL" not in txt, f"Forbidden INTENT_CALL in {sub}/{fn}"
 
-print("  OK: v0.5.0 bubble, godashboard, CLI, and call-exclusion invariants verified")
+print("  OK: v0.5.1 bubble (44x44/34), nav return default NO, YTM plain primary, godashboard iOS 15.8.8, and safety invariants verified")
 PY
 
 echo "ALL CHECKS PASSED"

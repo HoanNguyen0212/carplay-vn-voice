@@ -21,7 +21,7 @@
 #define M_PI 3.14159265358979323846
 #endif
 
-#define CPVN_VERSION "0.5.0"
+#define CPVN_VERSION "0.5.1"
 #define CPVN_CARPLAY_BTN_STEERING 5
 #define CPVN_CARPLAY_BTN_LONGPRESS 6
 
@@ -2482,10 +2482,10 @@ static NSString *cpvn_hud_symbol_name(NSString *phase) {
 
 static uint64_t cpvn_execute_go_dashboard(uint64_t seq, const char *sourceTag);
 
-/* ---- CarPlay Aero Mic Glass Floating Bubble (v0.5.0, Option 2) ---- */
-static const CGFloat kCPVNBubbleWinSize = 58.0;
-static const CGFloat kCPVNBubbleSize = 50.0;
-static const CGFloat kCPVNBubbleInset = 4.0;
+/* ---- CarPlay Aero Mic Glass Floating Bubble (v0.5.1, compact 2/3 diameter) ---- */
+static const CGFloat kCPVNBubbleWinSize = 44.0;
+static const CGFloat kCPVNBubbleSize = 34.0;
+static const CGFloat kCPVNBubbleInset = 5.0;
 static const CGFloat kCPVNBubbleEdgeInset = 4.0;
 static const CGFloat kCPVNBubbleDockPad = 6.0;
 static const CGFloat kCPVNBubbleDefaultYRatio = 0.42;
@@ -2736,10 +2736,12 @@ static void cpvn_bubble_load_pos(BOOL *outRightEdge, CGFloat *outYRatio) {
 
 - (void)buildVectorMicLayersInView:(UIView *)host {
     UIColor *micWhite = [UIColor colorWithRed:245.0/255.0 green:247.0/255.0 blue:250.0/255.0 alpha:1.0];
+    const CGFloat s = kCPVNBubbleSize / 50.0;
+    const CGFloat cx = kCPVNBubbleSize * 0.5;
 
     CAShapeLayer *capsule = [CAShapeLayer layer];
     capsule.frame = host.bounds;
-    UIBezierPath *capPath = [UIBezierPath bezierPathWithRoundedRect:CGRectMake(21.25, 11.5, 7.5, 13.0) cornerRadius:3.75];
+    UIBezierPath *capPath = [UIBezierPath bezierPathWithRoundedRect:CGRectMake(21.25 * s, 11.5 * s, 7.5 * s, 13.0 * s) cornerRadius:3.75 * s];
     capsule.path = capPath.CGPath;
     capsule.fillColor = micWhite.CGColor;
     capsule.strokeColor = [UIColor clearColor].CGColor;
@@ -2749,16 +2751,16 @@ static void cpvn_bubble_load_pos(BOOL *outRightEdge, CGFloat *outYRatio) {
     CAShapeLayer *cradle = [CAShapeLayer layer];
     cradle.frame = host.bounds;
     UIBezierPath *cPath = [UIBezierPath bezierPath];
-    [cPath moveToPoint:CGPointMake(17.25, 21.5)];
-    [cPath addArcWithCenter:CGPointMake(25.0, 21.5) radius:7.75 startAngle:(CGFloat)M_PI endAngle:0.0 clockwise:NO];
-    [cPath moveToPoint:CGPointMake(25.0, 29.25)];
-    [cPath addLineToPoint:CGPointMake(25.0, 33.75)];
-    [cPath moveToPoint:CGPointMake(20.0, 33.75)];
-    [cPath addLineToPoint:CGPointMake(30.0, 33.75)];
+    [cPath moveToPoint:CGPointMake(17.25 * s, 21.5 * s)];
+    [cPath addArcWithCenter:CGPointMake(cx, 21.5 * s) radius:7.75 * s startAngle:(CGFloat)M_PI endAngle:0.0 clockwise:NO];
+    [cPath moveToPoint:CGPointMake(cx, 29.25 * s)];
+    [cPath addLineToPoint:CGPointMake(cx, 33.75 * s)];
+    [cPath moveToPoint:CGPointMake(20.0 * s, 33.75 * s)];
+    [cPath addLineToPoint:CGPointMake(30.0 * s, 33.75 * s)];
     cradle.path = cPath.CGPath;
     cradle.fillColor = [UIColor clearColor].CGColor;
     cradle.strokeColor = micWhite.CGColor;
-    cradle.lineWidth = 1.9;
+    cradle.lineWidth = 1.45;
     cradle.lineCap = kCALineCapRound;
     cradle.lineJoin = kCALineJoinRound;
     [host.layer addSublayer:cradle];
@@ -2771,7 +2773,7 @@ static void cpvn_bubble_load_pos(BOOL *outRightEdge, CGFloat *outYRatio) {
                                   color:(UIColor *)color
                               lineWidth:(CGFloat)lineWidth {
     CAShapeLayer *arc = [CAShapeLayer layer];
-    UIBezierPath *path = [UIBezierPath bezierPathWithArcCenter:CGPointMake(kCPVNBubbleSize * 0.5, kCPVNBubbleSize * 0.5 - 1.5)
+    UIBezierPath *path = [UIBezierPath bezierPathWithArcCenter:CGPointMake(kCPVNBubbleSize * 0.5, kCPVNBubbleSize * 0.5 - 1.0)
                                                         radius:radius
                                                     startAngle:startAngle
                                                       endAngle:endAngle
@@ -2812,7 +2814,7 @@ static void cpvn_bubble_load_pos(BOOL *outRightEdge, CGFloat *outYRatio) {
             self.posLoaded = YES;
         }
 
-        /* Strictly compact 58x58 pt window: touches outside pass natively to CarPlay */
+        /* Strictly compact 44x44 pt window: touches outside pass natively to CarPlay */
         CPVNBubbleWindow *win = [[CPVNBubbleWindow alloc] initWithWindowScene:scene];
         win.frame = CGRectMake(0.0, 0.0, kCPVNBubbleWinSize, kCPVNBubbleWinSize);
         win.backgroundColor = [UIColor clearColor];
@@ -2829,7 +2831,7 @@ static void cpvn_bubble_load_pos(BOOL *outRightEdge, CGFloat *outYRatio) {
         vc.view.clipsToBounds = NO;
         win.rootViewController = vc;
 
-        /* Aero Mic Glass (50x50 pt circular smoked-glass disc centered at (4,4)) */
+        /* Aero Mic Glass (34x34 pt circular smoked-glass disc centered at (5,5)) */
         UIView *bubble = [[UIView alloc] initWithFrame:CGRectMake(kCPVNBubbleInset, kCPVNBubbleInset, kCPVNBubbleSize, kCPVNBubbleSize)];
         bubble.backgroundColor = [UIColor clearColor];
         bubble.userInteractionEnabled = YES;
@@ -2837,13 +2839,13 @@ static void cpvn_bubble_load_pos(BOOL *outRightEdge, CGFloat *outYRatio) {
         bubble.alpha = kCPVNBubbleIdleAlpha;
         bubble.layer.shadowColor = [UIColor blackColor].CGColor;
         bubble.layer.shadowOpacity = 0.45f;
-        bubble.layer.shadowRadius = 6.0;
-        bubble.layer.shadowOffset = CGSizeMake(0.0, 2.0);
+        bubble.layer.shadowRadius = 4.5;
+        bubble.layer.shadowOffset = CGSizeMake(0.0, 1.5);
         bubble.layer.shadowPath = [UIBezierPath bezierPathWithOvalInRect:bubble.bounds].CGPath;
 
-        /* Pulsing Soul Red outer halo ring (fits inside 58x58 window) */
+        /* Pulsing Soul Red outer halo ring (fits inside 44x44 window with 5pt margin) */
         UIBezierPath *haloPath = [UIBezierPath bezierPathWithArcCenter:CGPointMake(kCPVNBubbleSize * 0.5, kCPVNBubbleSize * 0.5)
-                                                                radius:(kCPVNBubbleSize * 0.5) + 1.5
+                                                                radius:(kCPVNBubbleSize * 0.5) + 1.8
                                                             startAngle:0.0
                                                               endAngle:(CGFloat)(2.0 * M_PI)
                                                              clockwise:YES];
@@ -2852,7 +2854,7 @@ static void cpvn_bubble_load_pos(BOOL *outRightEdge, CGFloat *outYRatio) {
         haloRing.path = haloPath.CGPath;
         haloRing.fillColor = [UIColor clearColor].CGColor;
         haloRing.strokeColor = cpvn_kodo_soul_red().CGColor;
-        haloRing.lineWidth = 2.0;
+        haloRing.lineWidth = 1.6;
         haloRing.opacity = 0.0f;
         [bubble.layer addSublayer:haloRing];
 
@@ -2873,20 +2875,20 @@ static void cpvn_bubble_load_pos(BOOL *outRightEdge, CGFloat *outYRatio) {
         CAShapeLayer *topHighlight = [CAShapeLayer layer];
         topHighlight.frame = bubble.bounds;
         UIBezierPath *hlPath = [UIBezierPath bezierPathWithArcCenter:CGPointMake(kCPVNBubbleSize * 0.5, kCPVNBubbleSize * 0.5)
-                                                              radius:(kCPVNBubbleSize * 0.5) - 2.2
+                                                              radius:(kCPVNBubbleSize * 0.5) - 1.6
                                                           startAngle:(CGFloat)(M_PI * 1.18)
                                                             endAngle:(CGFloat)(M_PI * 1.82)
                                                            clockwise:YES];
         topHighlight.path = hlPath.CGPath;
         topHighlight.fillColor = [UIColor clearColor].CGColor;
         topHighlight.strokeColor = [UIColor colorWithWhite:1.0 alpha:0.26].CGColor;
-        topHighlight.lineWidth = 1.0;
+        topHighlight.lineWidth = 0.85;
         topHighlight.lineCap = kCALineCapRound;
         [tintView.layer addSublayer:topHighlight];
 
-        /* Outer translucent satin silver rim rgba(218,224,234,0.45) 1.25pt */
+        /* Outer translucent satin silver rim rgba(218,224,234,0.45) 1.05pt */
         UIBezierPath *ringPath = [UIBezierPath bezierPathWithArcCenter:CGPointMake(kCPVNBubbleSize * 0.5, kCPVNBubbleSize * 0.5)
-                                                                radius:(kCPVNBubbleSize * 0.5) - 0.75
+                                                                radius:(kCPVNBubbleSize * 0.5) - 0.55
                                                             startAngle:0.0
                                                               endAngle:(CGFloat)(2.0 * M_PI)
                                                              clockwise:YES];
@@ -2895,7 +2897,7 @@ static void cpvn_bubble_load_pos(BOOL *outRightEdge, CGFloat *outYRatio) {
         rim.path = ringPath.CGPath;
         rim.fillColor = [UIColor clearColor].CGColor;
         rim.strokeColor = cpvn_bubble_silver_rim().CGColor;
-        rim.lineWidth = 1.25;
+        rim.lineWidth = 1.05;
         [bubble.layer addSublayer:rim];
 
         /* Listening dual-color glow ring: Cyan (#00D4FF) -> Soul Red (#D91E36) */
@@ -2913,7 +2915,7 @@ static void cpvn_bubble_load_pos(BOOL *outRightEdge, CGFloat *outYRatio) {
         glowMask.path = ringPath.CGPath;
         glowMask.fillColor = [UIColor clearColor].CGColor;
         glowMask.strokeColor = [UIColor whiteColor].CGColor;
-        glowMask.lineWidth = 2.2;
+        glowMask.lineWidth = 1.8;
         glowRing.mask = glowMask;
         glowRing.opacity = 0.0f;
         [bubble.layer addSublayer:glowRing];
@@ -2927,7 +2929,7 @@ static void cpvn_bubble_load_pos(BOOL *outRightEdge, CGFloat *outYRatio) {
         amberArc.path = ringPath.CGPath;
         amberArc.fillColor = [UIColor clearColor].CGColor;
         amberArc.strokeColor = cpvn_bubble_amber().CGColor;
-        amberArc.lineWidth = 2.3;
+        amberArc.lineWidth = 1.9;
         amberArc.lineCap = kCALineCapRound;
         amberArc.strokeStart = 0.0;
         amberArc.strokeEnd = 0.34;
@@ -2938,7 +2940,7 @@ static void cpvn_bubble_load_pos(BOOL *outRightEdge, CGFloat *outYRatio) {
         silverArc.path = ringPath.CGPath;
         silverArc.fillColor = [UIColor clearColor].CGColor;
         silverArc.strokeColor = [UIColor colorWithRed:226.0/255.0 green:232.0/255.0 blue:240.0/255.0 alpha:0.85].CGColor;
-        silverArc.lineWidth = 1.6;
+        silverArc.lineWidth = 1.3;
         silverArc.lineCap = kCALineCapRound;
         silverArc.strokeStart = 0.52;
         silverArc.strokeEnd = 0.74;
@@ -2948,10 +2950,10 @@ static void cpvn_bubble_load_pos(BOOL *outRightEdge, CGFloat *outYRatio) {
         /* Side soundwave brackets for listening state (Cyan left, Soul Red right) */
         UIColor *cyanCol = cpvn_bubble_cyan();
         UIColor *redCol = cpvn_kodo_soul_red();
-        CAShapeLayer *lInner = [self makeWaveArcWithRadius:13.0 startAngle:(CGFloat)(M_PI - 0.52) endAngle:(CGFloat)(M_PI + 0.52) color:cyanCol lineWidth:1.8];
-        CAShapeLayer *lOuter = [self makeWaveArcWithRadius:17.5 startAngle:(CGFloat)(M_PI - 0.42) endAngle:(CGFloat)(M_PI + 0.42) color:cyanCol lineWidth:1.4];
-        CAShapeLayer *rInner = [self makeWaveArcWithRadius:13.0 startAngle:-0.52f endAngle:0.52f color:redCol lineWidth:1.8];
-        CAShapeLayer *rOuter = [self makeWaveArcWithRadius:17.5 startAngle:-0.42f endAngle:0.42f color:redCol lineWidth:1.4];
+        CAShapeLayer *lInner = [self makeWaveArcWithRadius:9.2 startAngle:(CGFloat)(M_PI - 0.52) endAngle:(CGFloat)(M_PI + 0.52) color:cyanCol lineWidth:1.35];
+        CAShapeLayer *lOuter = [self makeWaveArcWithRadius:12.4 startAngle:(CGFloat)(M_PI - 0.42) endAngle:(CGFloat)(M_PI + 0.42) color:cyanCol lineWidth:1.05];
+        CAShapeLayer *rInner = [self makeWaveArcWithRadius:9.2 startAngle:-0.52f endAngle:0.52f color:redCol lineWidth:1.35];
+        CAShapeLayer *rOuter = [self makeWaveArcWithRadius:12.4 startAngle:-0.42f endAngle:0.42f color:redCol lineWidth:1.05];
         [bubble.layer addSublayer:lInner];
         [bubble.layer addSublayer:lOuter];
         [bubble.layer addSublayer:rInner];
@@ -2960,8 +2962,8 @@ static void cpvn_bubble_load_pos(BOOL *outRightEdge, CGFloat *outYRatio) {
         /* Pure CAShapeLayer Aero Mic vector (zero PNG assets) + glowing red capsule pip */
         [self buildVectorMicLayersInView:bubble];
 
-        UIView *dot = [[UIView alloc] initWithFrame:CGRectMake(22.5, 38.0, 5.0, 5.0)];
-        dot.layer.cornerRadius = 2.5;
+        UIView *dot = [[UIView alloc] initWithFrame:CGRectMake(15.1, 26.2, 3.8, 3.8)];
+        dot.layer.cornerRadius = 1.9;
         dot.backgroundColor = redCol;
         dot.alpha = 0.0;
         dot.userInteractionEnabled = NO;
@@ -3124,8 +3126,8 @@ static void cpvn_bubble_load_pos(BOOL *outRightEdge, CGFloat *outYRatio) {
     self.waveArcLayers[1].opacity = outerOp;
     self.waveArcLayers[2].opacity = innerOp;
     self.waveArcLayers[3].opacity = outerOp;
-    self.waveArcLayers[0].lineWidth = (CGFloat)(1.5 + clamped * 0.9);
-    self.waveArcLayers[2].lineWidth = (CGFloat)(1.5 + clamped * 0.9);
+    self.waveArcLayers[0].lineWidth = (CGFloat)(1.15 + clamped * 0.65);
+    self.waveArcLayers[2].lineWidth = (CGFloat)(1.15 + clamped * 0.65);
 }
 
 - (void)scheduleIdleDimForGen:(uint64_t)gen delay:(NSTimeInterval)delaySec {
@@ -4416,7 +4418,8 @@ static uint64_t cpvn_execute_go_dashboard(uint64_t seq, const char *sourceTag) {
         id activeApp = cpvn_query_id_getter(dashboard, @"activeApplication")
                     ?: cpvn_query_id_getter(dashboard, @"foregroundApplication")
                     ?: cpvn_query_id_getter(dashboard, @"currentApplication");
-        BOOL hasActiveApp = (activeApp != nil) || (activeBundle != nil && activeBundle.length > 0);
+        BOOL isDashboardBundle = (activeBundle != nil && [activeBundle isEqualToString:@"com.apple.CarPlay.dashboard"]);
+        BOOL hasActiveApp = (activeApp != nil) || (activeBundle != nil && activeBundle.length > 0 && !isDashboardBundle);
 
         id rootVC = cpvn_query_id_getter(dashboard, @"rootViewController")
                  ?: cpvn_query_id_getter(dashboard, @"currentBaseViewController")
@@ -4440,10 +4443,10 @@ static uint64_t cpvn_execute_go_dashboard(uint64_t seq, const char *sourceTag) {
                        || cpvn_query_integer_getter(rootVC, @"currentPageIndex", &pageIdx)
                        || cpvn_query_integer_getter(dashboard, @"currentPageIndex", &pageIdx);
 
-        /* Already showing Split-Screen Dashboard? Never toggle blindly! */
-        if (!hasActiveApp && ((hasDashFlag && isDashFlag) || (hasPageIdx && pageIdx == 0))) {
-            cpvn_log([NSString stringWithFormat:@"CARPLAY_GODASH seq=%llu src=%s ok=1 code=2 reason=already_dashboard page=%ld pageType=%ld hasDashFlag=%d dashFlag=%d",
-                      (unsigned long long)seq, src, (long)pageIdx, (long)pageType, hasDashFlag ? 1 : 0, isDashFlag ? 1 : 0]);
+        /* Already showing Split-Screen Dashboard? Never toggle blindly! (iOS 15.8.8 reports com.apple.CarPlay.dashboard with page=100 pageType=1; Icon Grid is page=101) */
+        if (!hasActiveApp && ((isDashboardBundle && (pageIdx == 100 || pageType == 1)) || (hasDashFlag && isDashFlag) || (hasPageIdx && pageIdx == 0))) {
+            cpvn_log([NSString stringWithFormat:@"CARPLAY_GODASH seq=%llu src=%s ok=1 code=2 reason=already_dashboard bundle=%@ page=%ld pageType=%ld hasDashFlag=%d dashFlag=%d",
+                      (unsigned long long)seq, src, activeBundle ?: @"-", (long)pageIdx, (long)pageType, hasDashFlag ? 1 : 0, isDashFlag ? 1 : 0]);
             return 2ULL;
         }
 
@@ -5190,6 +5193,8 @@ static int gYTMVidHiToken = NOTIFY_TOKEN_INVALID;
 static int gYTMVidLoToken = NOTIFY_TOKEN_INVALID;
 static int gYTMOpenURLAckToken = NOTIFY_TOKEN_INVALID;
 static uint16_t gYTMLastHandledSeq = 0;
+static uint16_t gYTMInFlightSeq = 0;
+static double gYTMBridgeRegSec = 0.0;
 static uint8_t gYTMLastAckStatus = 0;
 static uint8_t gYTMLastAckMethod = 0;
 static uint32_t gYTMLastAckDetail = 0;
@@ -5534,6 +5539,10 @@ static void cpvn_ytm_handle_openurl_notify_attempt(NSUInteger attempt) {
                           gYTMLastAckDetail | CPVN_YTM_DETAIL_DUPLICATE_SEQ);
         return;
     }
+    if (attempt == 0u && gYTMInFlightSeq != 0u && seq == gYTMInFlightSeq) {
+        cpvn_ytm_log([NSString stringWithFormat:@"YTM_OPENURL_INFLIGHT seq=%u vid=%s", seq, vidBuf]);
+        return;
+    }
 
     UIApplication *app = [UIApplication sharedApplication];
     id delegate = app ? app.delegate : nil;
@@ -5541,6 +5550,7 @@ static void cpvn_ytm_handle_openurl_notify_attempt(NSUInteger attempt) {
     if (!delegateReady) {
         /* Cold-start guard: do NOT poison gYTMLastHandledSeq while YTMAppDelegate is initializing */
         if (attempt < 10u) {
+            gYTMInFlightSeq = seq;
             cpvn_ytm_log([NSString stringWithFormat:@"YTM_DELEGATE_WAIT seq=%u vid=%s attempt=%lu", seq, vidBuf, (unsigned long)attempt]);
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.20 * NSEC_PER_SEC)),
                            dispatch_get_main_queue(),
@@ -5551,6 +5561,7 @@ static void cpvn_ytm_handle_openurl_notify_attempt(NSUInteger attempt) {
                            });
             return;
         }
+        gYTMInFlightSeq = 0;
         cpvn_ytm_log([NSString stringWithFormat:@"YTM_DELEGATE_TIMEOUT seq=%u vid=%s attempts=%lu", seq, vidBuf, (unsigned long)attempt]);
         cpvn_ytm_post_ack(seq, CPVN_YTM_STATUS_ERR, CPVN_YTM_METHOD_NONE, CPVN_YTM_DETAIL_NO_DELEGATE);
         return;
@@ -5589,20 +5600,15 @@ static void cpvn_ytm_handle_openurl_notify_attempt(NSUInteger attempt) {
     NSString *httpsUrlStr = [NSString stringWithFormat:@"https://music.youtube.com/watch?v=%s", vidBuf];
     NSString *primaryUrlStr = nil;
     uint8_t primaryMethod = CPVN_YTM_METHOD_PLAIN_YTM;
-    BOOL primaryWasApplink = NO;
 
-    if (radio) {
-        if (preferYTM) {
-            primaryUrlStr = [NSString stringWithFormat:@"youtubemusic://music.youtube.com/watch?v=%s&list=RDAMVM%s", vidBuf, vidBuf];
-            primaryMethod = CPVN_YTM_METHOD_APPLINK_YTM;
-        } else {
-            primaryUrlStr = [NSString stringWithFormat:@"vnd.youtube.music://music.youtube.com/watch?v=%s&list=RDAMVM%s&feature=applinks", vidBuf, vidBuf];
-            primaryMethod = CPVN_YTM_METHOD_APPLINK_VND;
-        }
-        primaryWasApplink = YES;
-    } else {
+    /* v0.5.1: On iOS 15.8.8 + YouTubeMusic 8.21.3, &list=RDAMVM returns ret=1 yet NEVER switches tracks.
+     * Always use plain youtubemusic://music.youtube.com/watch?v=VIDEOID as primary when prefer_ytm is set. */
+    if (preferYTM || !radio) {
         primaryUrlStr = plainYTMUrlStr;
         primaryMethod = CPVN_YTM_METHOD_PLAIN_YTM;
+    } else {
+        primaryUrlStr = [NSString stringWithFormat:@"vnd.youtube.music://music.youtube.com/watch?v=%s&list=RDAMVM%s&feature=applinks", vidBuf, vidBuf];
+        primaryMethod = CPVN_YTM_METHOD_APPLINK_VND;
     }
 
     uint8_t status = CPVN_YTM_STATUS_NO;
@@ -5623,6 +5629,23 @@ static void cpvn_ytm_handle_openurl_notify_attempt(NSUInteger attempt) {
         } else {
             if (threw) {
                 detailFlags |= CPVN_YTM_DETAIL_EXCEPTION;
+            }
+            double bridgeAgeSec = (gYTMBridgeRegSec > 0.0) ? (cpvn_monotonic_sec() - gYTMBridgeRegSec) : 999.0;
+            BOOL isColdWindow = (beforeTitle.length == 0 || bridgeAgeSec < 4.0);
+            if (!threw && attempt < 1u && isColdWindow) {
+                /* Cold-start in-bridge retry: wait 1.2s non-blocking before retrying plain youtubemusic://
+                 * so daemon does not prematurely fall back to full-screen launch while YTM finishes booting. */
+                gYTMInFlightSeq = seq;
+                cpvn_ytm_log([NSString stringWithFormat:@"YTM_COLD_RETRY_WAIT seq=%u vid=%@ attempt=%lu age=%.2f before_len=%lu delay=1.2",
+                              seq, videoId, (unsigned long)attempt, bridgeAgeSec, (unsigned long)beforeTitle.length]);
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.2 * (double)NSEC_PER_SEC)),
+                               dispatch_get_main_queue(),
+                               ^{
+                                   @autoreleasepool {
+                                       cpvn_ytm_handle_openurl_notify_attempt(attempt + 1u);
+                                   }
+                               });
+                return;
             }
             if (allowFallback && ![primaryUrlStr isEqualToString:plainYTMUrlStr]) {
                 BOOL fbThrew = NO;
@@ -5656,6 +5679,7 @@ static void cpvn_ytm_handle_openurl_notify_attempt(NSUInteger attempt) {
         }
     }
 
+    gYTMInFlightSeq = 0;
     gYTMLastHandledSeq = seq;
     gYTMLastAckStatus = status;
     gYTMLastAckMethod = methodCode;
@@ -5663,8 +5687,8 @@ static void cpvn_ytm_handle_openurl_notify_attempt(NSUInteger attempt) {
     cpvn_ytm_post_ack(seq, status, methodCode, detailFlags);
 
     double verifyDelaySec = 1.8;
-    cpvn_ytm_log([NSString stringWithFormat:@"YTM_OPENURL seq=%u vid=%@ flags=0x%02x prefer_ytm=%d primary_method=%u verify_delay=%.1f state=%@ before_title=\"%@\" before_artist=\"%@\" before_rate=%.2f ok=%d status=%u method=%u detail=0x%08x",
-                  seq, videoId, flags, preferYTM ? 1 : 0, primaryMethod, verifyDelaySec,
+    cpvn_ytm_log([NSString stringWithFormat:@"YTM_OPENURL seq=%u vid=%@ flags=0x%02x prefer_ytm=%d primary_method=%u verify_delay=%.1f attempt=%lu state=%@ before_title=\"%@\" before_artist=\"%@\" before_rate=%.2f ok=%d status=%u method=%u detail=0x%08x",
+                  seq, videoId, flags, preferYTM ? 1 : 0, primaryMethod, verifyDelaySec, (unsigned long)attempt,
                   cpvn_ytm_app_state_name(appState),
                   beforeTitle, beforeArtist, beforeRate,
                   ok ? 1 : 0, status, methodCode, detailFlags]);
@@ -5680,8 +5704,13 @@ static void cpvn_ytm_handle_openurl_notify_attempt(NSUInteger attempt) {
                            double afterRate = 0.0;
                            cpvn_ytm_snapshot_now_playing(&afterPresent, &afterTitle, &afterArtist, &afterRate);
 
-                           BOOL titleChanged = (afterTitle.length > 0 &&
-                                                (savedBeforeTitle.length == 0 || ![afterTitle isEqualToString:savedBeforeTitle]));
+                           /* Never treat mere before_rate 0->1 resume of the SAME before_title as changed=1 */
+                           BOOL titleChanged = NO;
+                           if (savedBeforeTitle.length > 0) {
+                               titleChanged = (afterTitle.length > 0 && ![afterTitle isEqualToString:savedBeforeTitle]);
+                           } else {
+                               titleChanged = (afterTitle.length > 0 || afterRate > 0.5);
+                           }
                            cpvn_ytm_log([NSString stringWithFormat:@"YTM_VERIFY seq=%u vid=%@ before_title=\"%@\" after_title=\"%@\" before_rate=%.2f after_rate=%.2f changed=%d np=%d",
                                          seq, videoId, savedBeforeTitle, afterTitle, beforeRate, afterRate,
                                          titleChanged ? 1 : 0, afterPresent ? 1 : 0]);
@@ -5697,49 +5726,45 @@ static void cpvn_ytm_handle_openurl_notify_attempt(NSUInteger attempt) {
                            id ctrl = gYTMCarPlayContentController;
                            SEL playSel = NSSelectorFromString(@"playMediaItemID:withCompletion:");
                            BOOL playAvail = (ctrl != nil && [ctrl respondsToSelector:playSel]);
-                           cpvn_ytm_log([NSString stringWithFormat:@"YTM_VERIFY_UNCHANGED seq=%u vid=%@ primary_applink=%d play_media_avail=%d",
-                                         seq, videoId, primaryWasApplink ? 1 : 0, playAvail ? 1 : 0]);
+                           cpvn_ytm_log([NSString stringWithFormat:@"YTM_VERIFY_UNCHANGED seq=%u vid=%@ play_media_avail=%d",
+                                         seq, videoId, playAvail ? 1 : 0]);
 
-                           if (primaryWasApplink) {
-                               UIApplication *curApp = [UIApplication sharedApplication];
-                               id curDelegate = curApp ? curApp.delegate : nil;
-                               BOOL retryThrew = NO;
-                               NSURL *retryURL = [NSURL URLWithString:plainYTMUrlStr];
-                               BOOL retryOk = cpvn_ytm_invoke_delegate_openurl(curApp, curDelegate, retryURL, &retryThrew);
-                               cpvn_ytm_log([NSString stringWithFormat:@"YTM_RETRY_PLAIN seq=%u vid=%@ ok=%d threw=%d",
-                                             seq, videoId, retryOk ? 1 : 0, retryThrew ? 1 : 0]);
-                               if (!retryOk) {
-                                   if (playAvail) {
-                                       cpvn_ytm_try_play_media_item_id(videoId, seq, @"retry_plain_no");
-                                   }
-                                   return;
-                               }
-                               dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)),
-                                              dispatch_get_main_queue(),
-                                              ^{
-                                                  @autoreleasepool {
-                                                      BOOL p2 = NO;
-                                                      NSString *t2 = @"";
-                                                      NSString *a2 = @"";
-                                                      double r2 = 0.0;
-                                                      cpvn_ytm_snapshot_now_playing(&p2, &t2, &a2, &r2);
-                                                      BOOL ch2 = (t2.length > 0 &&
-                                                                  (savedBeforeTitle.length == 0 || ![t2 isEqualToString:savedBeforeTitle]));
-                                                      cpvn_ytm_log([NSString stringWithFormat:@"YTM_VERIFY2 seq=%u vid=%@ title=\"%@\" rate=%.2f changed=%d",
-                                                                    seq, videoId, t2, r2, ch2 ? 1 : 0]);
-                                                      if (ch2) {
-                                                          if (r2 < 0.1 && forcePlay) {
-                                                              BOOL mrOk2 = cpvn_ytm_send_mr_play();
-                                                              cpvn_ytm_log([NSString stringWithFormat:@"YTM_FORCE_PLAY2 seq=%u vid=%@ ok=%d", seq, videoId, mrOk2 ? 1 : 0]);
-                                                          }
-                                                      } else {
-                                                          cpvn_ytm_try_play_media_item_id(videoId, seq, @"verify2_unchanged");
-                                                      }
-                                                  }
-                                              });
-                           } else if (playAvail) {
-                               cpvn_ytm_try_play_media_item_id(videoId, seq, @"verify_unchanged");
+                           UIApplication *curApp = [UIApplication sharedApplication];
+                           id curDelegate = curApp ? curApp.delegate : nil;
+                           BOOL retryThrew = NO;
+                           NSURL *retryURL = [NSURL URLWithString:plainYTMUrlStr];
+                           BOOL retryOk = cpvn_ytm_invoke_delegate_openurl(curApp, curDelegate, retryURL, &retryThrew);
+                           cpvn_ytm_log([NSString stringWithFormat:@"YTM_RETRY_PLAIN seq=%u vid=%@ ok=%d threw=%d",
+                                         seq, videoId, retryOk ? 1 : 0, retryThrew ? 1 : 0]);
+                           if (!retryOk && playAvail) {
+                               cpvn_ytm_try_play_media_item_id(videoId, seq, @"retry_plain_no");
                            }
+                           dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * (double)NSEC_PER_SEC)),
+                                          dispatch_get_main_queue(),
+                                          ^{
+                                              @autoreleasepool {
+                                                  BOOL p2 = NO;
+                                                  NSString *t2 = @"";
+                                                  NSString *a2 = @"";
+                                                  double r2 = 0.0;
+                                                  cpvn_ytm_snapshot_now_playing(&p2, &t2, &a2, &r2);
+                                                  BOOL ch2 = NO;
+                                                  if (savedBeforeTitle.length > 0) {
+                                                      ch2 = (t2.length > 0 && ![t2 isEqualToString:savedBeforeTitle]);
+                                                  } else {
+                                                      ch2 = (t2.length > 0 || r2 > 0.5);
+                                                  }
+                                                  cpvn_ytm_log([NSString stringWithFormat:@"YTM_VERIFY2 seq=%u vid=%@ title=\"%@\" rate=%.2f changed=%d",
+                                                                seq, videoId, t2, r2, ch2 ? 1 : 0]);
+                                                  if (r2 < 0.1 && forcePlay) {
+                                                      BOOL mrOk2 = cpvn_ytm_send_mr_play();
+                                                      cpvn_ytm_log([NSString stringWithFormat:@"YTM_FORCE_PLAY2 seq=%u vid=%@ ok=%d", seq, videoId, mrOk2 ? 1 : 0]);
+                                                  }
+                                                  if (!ch2 && playAvail) {
+                                                      cpvn_ytm_try_play_media_item_id(videoId, seq, @"verify2_unchanged");
+                                                  }
+                                              }
+                                          });
                        }
                    });
 }
@@ -5747,6 +5772,7 @@ static void cpvn_ytm_handle_openurl_notify_attempt(NSUInteger attempt) {
 static void cpvn_register_ytm_notify_bridge(void) {
     static dispatch_once_t regOnceToken;
     dispatch_once(&regOnceToken, ^{
+        gYTMBridgeRegSec = cpvn_monotonic_sec();
         int hiTok = NOTIFY_TOKEN_INVALID;
         int loTok = NOTIFY_TOKEN_INVALID;
         int ackTok = NOTIFY_TOKEN_INVALID;
