@@ -1130,7 +1130,11 @@ static NSDictionary<NSString *, NSString *> *CPVNSanitizeStringDict(id raw, BOOL
 }
 
 - (nullable NSString *)pickRotatedVideoIdFromCandidates:(NSArray<NSString *> *)candidates
-                                               queryKey:(NSString *)queryKey {
+                                               queryKey:(NSString *)queryKey
+                                         outPickedIndex:(NSUInteger *)outPickedIndex {
+    if (outPickedIndex) {
+        *outPickedIndex = 0;
+    }
     if (!candidates || candidates.count == 0) {
         return nil;
     }
@@ -1153,25 +1157,31 @@ static NSDictionary<NSString *, NSString *> *CPVNSanitizeStringDict(id raw, BOOL
             self.recentYTMByQuery[key] = recent;
         }
         NSString *picked = nil;
-        for (NSString *cand in candidates) {
+        NSUInteger pickedIdx = 0;
+        for (NSUInteger ci = 0; ci < candidates.count; ci++) {
+            NSString *cand = candidates[ci];
             if (![recent containsObject:cand]) {
                 picked = cand;
+                pickedIdx = ci;
                 break;
             }
         }
         if (!picked) {
             /* All candidates were seen recently: pick the least-recently-played one */
             NSUInteger oldestIdx = NSNotFound;
-            for (NSString *cand in candidates) {
+            for (NSUInteger ci = 0; ci < candidates.count; ci++) {
+                NSString *cand = candidates[ci];
                 NSUInteger idx = [recent indexOfObject:cand];
                 if (idx != NSNotFound && (oldestIdx == NSNotFound || idx < oldestIdx)) {
                     oldestIdx = idx;
                     picked = cand;
+                    pickedIdx = ci;
                 }
             }
         }
         if (!picked) {
             picked = candidates.firstObject;
+            pickedIdx = 0;
         }
         [recent removeObject:picked];
         [recent addObject:picked];
@@ -1186,6 +1196,9 @@ static NSDictionary<NSString *, NSString *> *CPVNSanitizeStringDict(id raw, BOOL
             if (evict) {
                 [self.recentYTMByQuery removeObjectForKey:evict];
             }
+        }
+        if (outPickedIndex) {
+            *outPickedIndex = pickedIdx;
         }
         return picked;
     }
@@ -1976,7 +1989,7 @@ static NSString *CPVNExtractVideoIDFromURL(NSURL *url) {
         }
     }
 
-    /* Cold-start wake + retry up to 5.0s (re-posting every 250ms) */
+    /* Cold-start wake + retry up to 7.0s (re-posting every 350ms) */
     if (!gotAck) {
         woke = YES;
         NSDictionary *wakeRes = [self requestCarPlayOpenApp:@"com.google.ios.youtubemusic"];
@@ -1987,15 +2000,15 @@ static NSString *CPVNExtractVideoIDFromURL(NSURL *url) {
                 (void)[self dispatchURLOnPhone:fbUrl scheme:scheme ?: @"youtubemusic"];
             }
         }
-        double retryEnd = CPVNMonotonicSeconds() + 5.00;
-        double nextPost = CPVNMonotonicSeconds() + 0.25;
+        double retryEnd = CPVNMonotonicSeconds() + 7.00;
+        double nextPost = CPVNMonotonicSeconds() + 0.35;
         while (CPVNMonotonicSeconds() < retryEnd) {
             double now = CPVNMonotonicSeconds();
             if (now >= nextPost) {
                 (void)notify_set_state(hiTok, hi);
                 (void)notify_set_state(loTok, lo);
                 (void)notify_post(CPVNNotifyYTMOpenURL);
-                nextPost = now + 0.25;
+                nextPost = now + 0.35;
             }
             usleep(30000);
             uint64_t ackState = 0;
@@ -2039,7 +2052,7 @@ static NSString *CPVNExtractVideoIDFromURL(NSURL *url) {
     if (ok) {
         if (cfg && cfg->keepSplitDashboard) {
             res[@"carplay_focus_skipped"] = @"keep_split_dashboard";
-            CPVNAppendLog([NSString stringWithFormat:@"ytm_focus_skipped seq=%u reason=keep_split_dashboard", seq]);
+            CPVNAppendLog([NSString stringWithFormat:@"carplay_focus skipped=keep_split_dashboard seq=%u", seq]);
         } else if (cfg && cfg->ytmOpenCarBridgePortal) {
             usleep(250000);
             NSString *focusScheme = ([scheme isEqualToString:@"youtube"] || [scheme isEqualToString:@"vnd.youtube"])
@@ -2732,7 +2745,7 @@ static void CPVNErrorHudAndVoice(NSString *reason, NSString **outHudTitle, NSStr
 
         case CPVN_INTENT_PLAY_YTMUSIC: {
             BOOL isGenreMix = (cpvn_is_genre_mix_query(query.UTF8String) != 0);
-            NSUInteger maxCandidates = isGenreMix ? 12u : 8u;
+            NSUInteger maxCandidates = isGenreMix ? 8u : 1u;
             NSArray<NSString *> *candidates = nil;
             if (isGenreMix) {
                 /* Genre/mood/collection queries: search unfiltered first for long mixes/compilations */
@@ -2746,10 +2759,15 @@ static void CPVNErrorHudAndVoice(NSString *reason, NSString **outHudTitle, NSStr
                     candidates = [self lookupVideoIdsForQuery:query songsOnly:0 maxCount:maxCandidates];
                 }
             }
-            NSString *videoId = [self pickRotatedVideoIdFromCandidates:candidates queryKey:query];
+            NSUInteger pickedIdx = 0;
+            NSString *videoId = isGenreMix
+                ? [self pickRotatedVideoIdFromCandidates:candidates queryKey:query outPickedIndex:&pickedIdx]
+                : candidates.firstObject;
             res[@"lookup_attempted"] = @YES;
             res[@"lookup_ok"] = @(videoId != nil);
             res[@"genre_mix"] = @(isGenreMix);
+            res[@"pool_count"] = @(candidates.count);
+            res[@"picked_idx"] = @(pickedIdx);
             res[@"candidates_count"] = @(candidates.count);
             if (!videoId) {
                 res[@"ok"] = @NO;
@@ -2767,8 +2785,8 @@ static void CPVNErrorHudAndVoice(NSString *reason, NSString **outHudTitle, NSStr
             }
             NSString *schemeStr = useVndYtm ? @"vnd.youtube.music" : @"youtubemusic";
             NSString *urlStr = [NSString stringWithUTF8String:urlBuf];
-            CPVNAppendLog([NSString stringWithFormat:@"ytm_resolved video_id=%@ scheme=%@ radio=1 genre_mix=%d candidates=%lu prefer_ytm=%d",
-                           videoId, schemeStr, isGenreMix ? 1 : 0, (unsigned long)candidates.count, useVndYtm ? 0 : 1]);
+            CPVNAppendLog([NSString stringWithFormat:@"ytm_resolved video_id=%@ scheme=%@ radio=1 genre_mix=%d pool_count=%lu picked_idx=%lu prefer_ytm=%d",
+                           videoId, schemeStr, isGenreMix ? 1 : 0, (unsigned long)candidates.count, (unsigned long)pickedIdx, useVndYtm ? 0 : 1]);
             res[@"video_id"] = videoId;
             res[@"prefer_ytm"] = @(useVndYtm == 0);
             res[@"resolved_url"] = urlStr ?: [NSNull null];

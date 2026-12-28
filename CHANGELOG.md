@@ -9,23 +9,25 @@ All notable changes to this project will be documented in this file.
   - Added `cpvn_is_genre_mix_query()` with expanded Vietnamese/English genre, mood, and mix/collection tables (`nhạc remix`, `nhạc trữ tình`, `nhạc bolero`, `nhạc trẻ`, `nhạc trịnh`, `liên khúc`, `tuyển tập`, `nonstop`, etc.).
   - Added `cpvn_extract_video_ids()` returning up to `max_ids` distinct valid 11-char YouTube video IDs; `cpvn_extract_first_video_id()` now delegates to it.
 - **Anti-repeat rotation & genre-aware InnerTube lookup (`daemon/CPVNVoiceEngine.m`):**
-  - Added `lookupVideoIdsForQuery:songsOnly:maxCount:` and LRU per-query anti-repeat rotation (up to 8 recent IDs per query, 32 tracked queries).
-  - Genre/mix queries search unfiltered (`songs_only=0`) first for full-length compilations/mixes; specific song/artist queries keep `songs_only=1` first.
+  - Added `lookupVideoIdsForQuery:songsOnly:maxCount:` and LRU per-query anti-repeat rotation (last 8 recent IDs per query, 32 tracked queries) logging `genre_mix=1 pool_count=N picked_idx=K`.
+  - Genre/mix queries search unfiltered (`songs_only=0`) first for up to 8 distinct mixes/compilations; specific song/artist queries keep `songs_only=1` first and pick top match #1.
 - **Split-dashboard preservation (`daemon/CPVNVoiceEngine.h`, `daemon/CPVNVoiceEngine.m`):**
-  - Added `keep_split_dashboard` config flag (default `YES`) skipping CarPlay full-screen focus switching after YouTube Music playback starts.
-- **Read-only `CarPlay.app` diagnostics for Step 2 (`tweak/CarPlayVNVoiceProbe.m`):**
+  - Added `keep_split_dashboard` config flag (default `YES`) skipping CarPlay full-screen focus switching after YouTube Music playback starts (logs `carplay_focus skipped=keep_split_dashboard`).
+- **Read-only `CarPlay.app` diagnostics for v0.5.0 prep (`tweak/CarPlayVNVoiceProbe.m`):**
+  - Added one-shot bounded read-only `CARPLAY_DASH_API` method probe (~2.5s after init inside `gIsCarPlayApp`, max 45 matching methods across 6 CarPlay dashboard classes, ZERO hooks/mutation).
   - Extended `carplay_dump` JSON report with read-only `diagnostics` (dashboard/env classes, scene activation state, screen bounds/nativeBounds/scale, right-hand-drive flags, scene windows, bounded view-controller tree, and key CarPlay layout class presence) plus a concise `CARPLAY_DUMP_DIAG` probe log line.
 
 ### Changed
-- **Prefer `youtubemusic://` scheme & cut retry delay (`daemon/CPVNVoiceEngine.m`, `tweak/CarPlayVNVoiceProbe.m`):**
+- **Prefer `youtubemusic://` without `feature=applinks` (`daemon/CPVNVoiceEngine.m`, `tweak/CarPlayVNVoiceProbe.m`):**
   - Daemon now sends `CPVN_YTM_FLAG_PREFER_YTM_SCHEME` (`flags=0x0F`) and builds `youtubemusic://` URLs ahead of `vnd.youtube.music://`.
-  - Tightened in-process verification timer from `1.8s` to `1.2s` when `prefer_ytm` is set, and logged `prefer_ytm`, `primary_method`, `verify_delay`, and `elapsed_ms`.
+  - In-process bridge uses `youtubemusic://music.youtube.com/watch?v=VIDEOID&list=RDAMVMVIDEOID` (no `feature=applinks`) when bit 1 is set, falling back to plain `youtubemusic://music.youtube.com/watch?v=VIDEOID` if title is unchanged after `1.8s` (keeps existing `vnd.youtube.music://` path when bit 1 is 0).
 
 ### Fixed
 - **Cold-start `YTM_BRIDGE` race (`tweak/CarPlayVNVoiceProbe.m`, `daemon/CPVNVoiceEngine.m`):**
-  - Registered Darwin-notify tokens and `CPVN_NOTIFY_YTM_OPENURL` listener immediately on main queue in the YouTube Music constructor (removing the `0.8s` registration delay); hooks install at `0.15s` with `delta_ms` timing logs.
+  - Registered Darwin-notify tokens and `CPVN_NOTIFY_YTM_OPENURL` listener immediately on main queue in the YouTube Music constructor (before installing hooks); hooks install at `0.15s` with `delta_ms` timing logs.
+  - Gated the 5-class YTM ObjC introspection behind opt-in flag (`CPVN_YTM_INTROSPECT=1` or `/var/jb/tmp/carplay-vn-voice-ytm-introspect` / temp flag file); default OFF in v0.4.2.
   - Added cold-start delegate wait (`attempt < 10`, `0.20s` interval) without poisoning `gYTMLastHandledSeq` when `UIApplication.delegate` is not yet ready.
-  - Shortened daemon initial wait (`1.2s` -> `0.9s`) and tightened cold-start re-post cadence (`500ms`/`3.0s` -> `250ms`/`5.0s`).
+  - Shortened daemon initial wait (`1.2s` -> `0.9s`) and expanded cold-start post-wake retry window from `3.0s` to `7.0s` (re-posting every `350ms`).
 
 ## [0.4.1] - 2026-12-27
 

@@ -3594,6 +3594,69 @@ static void cpvn_register_carplay_dump_bridge(void) {
               rc == NOTIFY_STATUS_OK ? 1 : 0, rc, gCarPlayDumpAckToken != NOTIFY_TOKEN_INVALID ? 1 : 0]);
 }
 
+static void cpvn_probe_carplay_dash_api(void) {
+    @try {
+        static NSString *const kClasses[] = {
+            @"CARDashboard",
+            @"CARRootViewController",
+            @"CARHomeViewController",
+            @"DBDashboard",
+            @"DBDashboardRootViewController",
+            @"DBDashboardHomeViewController"
+        };
+        static NSString *const kKeywords[] = {
+            @"home", @"dashboard", @"today", @"page", @"split",
+            @"event", @"baseview", @"icon", @"root"
+        };
+        static const NSUInteger kMaxMethods = 45u;
+        NSUInteger totalMatched = 0;
+        for (size_t ci = 0; ci < sizeof(kClasses) / sizeof(kClasses[0]); ci++) {
+            NSString *clsName = kClasses[ci];
+            Class cls = NSClassFromString(clsName);
+            if (!cls) {
+                cpvn_log([NSString stringWithFormat:@"CARPLAY_DASH_API class=%@ present=0", clsName]);
+                continue;
+            }
+            unsigned int count = 0;
+            Method *methods = class_copyMethodList(cls, &count);
+            NSUInteger clsMatched = 0;
+            cpvn_log([NSString stringWithFormat:@"CARPLAY_DASH_API class=%@ present=1 method_count=%u", clsName, count]);
+            if (methods) {
+                for (unsigned int mi = 0; mi < count && totalMatched < kMaxMethods; mi++) {
+                    SEL sel = method_getName(methods[mi]);
+                    const char *selCStr = sel ? sel_getName(sel) : NULL;
+                    if (!selCStr) {
+                        continue;
+                    }
+                    NSString *selStr = [NSString stringWithUTF8String:selCStr];
+                    if (!selStr) {
+                        continue;
+                    }
+                    BOOL hit = NO;
+                    for (size_t ki = 0; ki < sizeof(kKeywords) / sizeof(kKeywords[0]); ki++) {
+                        if ([selStr rangeOfString:kKeywords[ki] options:NSCaseInsensitiveSearch].location != NSNotFound) {
+                            hit = YES;
+                            break;
+                        }
+                    }
+                    if (!hit) {
+                        continue;
+                    }
+                    const char *enc = method_getTypeEncoding(methods[mi]) ?: "?";
+                    cpvn_log([NSString stringWithFormat:@"CARPLAY_DASH_API %@ -%@ [%s]", clsName, selStr, enc]);
+                    clsMatched++;
+                    totalMatched++;
+                }
+                free(methods);
+            }
+            cpvn_log([NSString stringWithFormat:@"CARPLAY_DASH_API done class=%@ matched=%lu total=%lu",
+                      clsName, (unsigned long)clsMatched, (unsigned long)totalMatched]);
+        }
+    } @catch (NSException *ex) {
+        cpvn_log([NSString stringWithFormat:@"CARPLAY_DASH_API exception=%@", ex.name ?: @"unknown"]);
+    }
+}
+
 static void cpvn_install_tweak(void) {
     /* Dynamic load SiriActivation & CarPlay without link-time dependencies */
     void *siriHandle = dlopen("/System/Library/PrivateFrameworks/SiriActivation.framework/SiriActivation", RTLD_LAZY | RTLD_NOLOAD);
@@ -3657,6 +3720,17 @@ static void cpvn_install_tweak(void) {
         cpvn_register_carplay_gohome_bridge();
         cpvn_register_carplay_dump_bridge();
         cpvn_record_carplay_init_ts();
+        /* One-shot read-only CarPlay Dashboard API probe for v0.5.0 prep (ZERO hooks, ZERO mutation) */
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.5 * NSEC_PER_SEC)),
+                       dispatch_get_global_queue(QOS_CLASS_UTILITY, 0),
+                       ^{
+                           @autoreleasepool {
+                               static dispatch_once_t dashProbeOnce;
+                               dispatch_once(&dashProbeOnce, ^{
+                                   cpvn_probe_carplay_dash_api();
+                               });
+                           }
+                       });
     }
 }
 
@@ -4086,7 +4160,7 @@ static void cpvn_ytm_handle_openurl_notify_attempt(NSUInteger attempt) {
 
     if (radio) {
         if (preferYTM) {
-            primaryUrlStr = [NSString stringWithFormat:@"youtubemusic://music.youtube.com/watch?v=%s&list=RDAMVM%s&feature=applinks", vidBuf, vidBuf];
+            primaryUrlStr = [NSString stringWithFormat:@"youtubemusic://music.youtube.com/watch?v=%s&list=RDAMVM%s", vidBuf, vidBuf];
             primaryMethod = CPVN_YTM_METHOD_APPLINK_YTM;
         } else {
             primaryUrlStr = [NSString stringWithFormat:@"vnd.youtube.music://music.youtube.com/watch?v=%s&list=RDAMVM%s&feature=applinks", vidBuf, vidBuf];
@@ -4155,7 +4229,7 @@ static void cpvn_ytm_handle_openurl_notify_attempt(NSUInteger attempt) {
     gYTMLastAckDetail = detailFlags;
     cpvn_ytm_post_ack(seq, status, methodCode, detailFlags);
 
-    double verifyDelaySec = (primaryWasApplink && preferYTM) ? 1.2 : 1.8;
+    double verifyDelaySec = 1.8;
     cpvn_ytm_log([NSString stringWithFormat:@"YTM_OPENURL seq=%u vid=%@ flags=0x%02x prefer_ytm=%d primary_method=%u verify_delay=%.1f state=%@ before_title=\"%@\" before_artist=\"%@\" before_rate=%.2f ok=%d status=%u method=%u detail=0x%08x",
                   seq, videoId, flags, preferYTM ? 1 : 0, primaryMethod, verifyDelaySec,
                   cpvn_ytm_app_state_name(appState),
@@ -4273,9 +4347,28 @@ static void cpvn_register_ytm_notify_bridge(void) {
     });
 }
 
+static BOOL cpvn_ytm_introspect_enabled(void) {
+    const char *env = getenv("CPVN_YTM_INTROSPECT");
+    if (env && strcmp(env, "1") == 0) {
+        return YES;
+    }
+    if (access("/var/jb/tmp/carplay-vn-voice-ytm-introspect", F_OK) == 0) {
+        return YES;
+    }
+    NSString *tmpFlag = [NSTemporaryDirectory() stringByAppendingPathComponent:@"carplay-vn-voice-ytm-introspect"];
+    if (tmpFlag.length > 0 && [[NSFileManager defaultManager] fileExistsAtPath:tmpFlag]) {
+        return YES;
+    }
+    return NO;
+}
+
 static void cpvn_install_ytm_hooks(void) {
     cpvn_ytm_log([NSString stringWithFormat:@"INIT v%s ytm_inprocess_bridge=1", CPVN_VERSION]);
-    cpvn_ytm_introspect_classes();
+    if (cpvn_ytm_introspect_enabled()) {
+        cpvn_ytm_introspect_classes();
+    } else {
+        cpvn_ytm_log(@"INTROSPECT skipped=opt_in_off");
+    }
 
     Class appDelegateCls = NSClassFromString(@"YTMAppDelegate");
     if (appDelegateCls) {
