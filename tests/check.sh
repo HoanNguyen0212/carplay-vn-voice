@@ -149,4 +149,53 @@ if hits:
 print(f"  OK: scanned {len(rel_files)} files, 0 findings")
 PY
 
+echo "[6/6] Checking v0.5.0 floating bubble, godashboard & safety invariants..."
+python3 - "$ROOT_DIR" <<'PY'
+import os
+import re
+import sys
+
+root = sys.argv[1]
+tweak = open(os.path.join(root, "tweak/CarPlayVNVoiceProbe.m"), "r", encoding="utf-8").read()
+engine_h = open(os.path.join(root, "daemon/CPVNVoiceEngine.h"), "r", encoding="utf-8").read()
+engine_m = open(os.path.join(root, "daemon/CPVNVoiceEngine.m"), "r", encoding="utf-8").read()
+main_m = open(os.path.join(root, "daemon/main.m"), "r", encoding="utf-8").read()
+
+for needle in (
+    "CPVNBubbleWindow",
+    "kCPVNBubbleWinSize = 58.0",
+    "kCPVNBubbleSize = 50.0",
+    "- 2.0;",
+    "Aero Mic Glass",
+    "UIBlurEffectStyleSystemUltraThinMaterialDark",
+    "floating_bubble_enabled",
+    "carplay_godashboard",
+    "carplay-vn-voice-bubble-pos.json",
+    "y_ratio",
+    "CARPLAY_GODASH",
+    "_onDashboardPage",
+):
+    assert needle in tweak, f"Missing in tweak/CarPlayVNVoiceProbe.m: {needle}"
+
+for needle in ("floatingBubbleEnabled", "splitDashboardNavDelaySec", "requestCarPlayGoDashboard"):
+    assert needle in engine_h, f"Missing in daemon/CPVNVoiceEngine.h: {needle}"
+
+for needle in ("floating_bubble_enabled", "split_dashboard_nav_delay_sec", "carplay_godashboard"):
+    assert needle in engine_m, f"Missing in daemon/CPVNVoiceEngine.m: {needle}"
+
+assert '"godashboard"' in main_m, "Missing godashboard CLI in daemon/main.m"
+
+# Safety rule: ZERO tel:// or INTENT_CALL in core/ and daemon/
+for sub in ("core", "daemon"):
+    d = os.path.join(root, sub)
+    for fn in os.listdir(d):
+        fp = os.path.join(d, fn)
+        if os.path.isfile(fp) and fn.endswith((".c", ".h", ".m")):
+            txt = open(fp, "r", encoding="utf-8").read()
+            assert "tel://" not in txt, f"Forbidden tel:// in {sub}/{fn}"
+            assert "INTENT_CALL" not in txt, f"Forbidden INTENT_CALL in {sub}/{fn}"
+
+print("  OK: v0.5.0 bubble, godashboard, CLI, and call-exclusion invariants verified")
+PY
+
 echo "ALL CHECKS PASSED"
