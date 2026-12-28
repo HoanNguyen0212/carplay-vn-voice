@@ -1131,6 +1131,121 @@ static void test_v041_ytm_ipc(void) {
     }
 }
 
+static void test_v042_genre_mix_and_multi_video_ids(void) {
+    /* Positive genre/mood/collection/mix queries */
+    static const char *const kGenrePos[] = {
+        "nhạc remix",
+        "nhac remix",
+        "nhạc bolero",
+        "nhạc trữ tình",
+        "nhac tru tinh",
+        "nhạc trẻ",
+        "nhạc trịnh",
+        "nhac trinh",
+        "nhạc không lời",
+        "nhạc tiền chiến",
+        "nhạc phòng trà",
+        "nhạc việt",
+        "liên khúc bolero",
+        "lien khuc nhac vang",
+        "tuyển tập nhạc trẻ",
+        "nonstop 2025",
+        "sơn tùng liên khúc",
+        "lofi",
+        "acoustic",
+        "bolero",
+        "khong loi",
+        "nhac hay",
+        "dj remix",
+        "edm",
+        "hip hop",
+        "bossa nova",
+        "trịnh"
+    };
+    /* Negative specific song/artist queries */
+    static const char *const kGenreNeg[] = {
+        "",
+        "nơi này có anh",
+        "noi nay co anh",
+        "sơn tùng",
+        "lạc trôi",
+        "em gái mưa",
+        "hồng nhan",
+        "cắt đôi nỗi sầu",
+        "bông hoa đẹp nhất",
+        "đom đóm",
+        "mỹ tâm"
+    };
+    size_t i;
+
+    ASSERT_INT_EQ(cpvn_is_genre_mix_query(NULL), 0, "genre mix NULL");
+    for (i = 0; i < sizeof(kGenrePos) / sizeof(kGenrePos[0]); ++i) {
+        ASSERT_INT_EQ(cpvn_is_genre_mix_query(kGenrePos[i]), 1, kGenrePos[i]);
+    }
+    for (i = 0; i < sizeof(kGenreNeg) / sizeof(kGenreNeg[0]); ++i) {
+        ASSERT_INT_EQ(cpvn_is_genre_mix_query(kGenreNeg[i]), 0, kGenreNeg[i]);
+    }
+
+    /* Multi videoId extraction, deduplication, whitespace tolerance, bounds */
+    {
+        const char *json =
+            "{\"items\":["
+            "{\"videoId\":\"AAAAAAAAAAA\"},"
+            "{\"videoId\" : \"BBBBBBBBBBB\"},"
+            "{\"videoId\":\"AAAAAAAAAAA\"},"
+            "{\"videoId\":\"short\"},"
+            "{\"videoId\":\"bad!char123\"},"
+            "{\"videoId\":\"CCCCCCCCCCC\"},"
+            "{\"videoId\":\"DDDDDDDDDDD\"}"
+            "]}";
+        char ids[4][CPVN_VIDEO_ID_LEN + 1];
+        char first[CPVN_VIDEO_ID_LEN + 1];
+        int n;
+
+        ASSERT_INT_EQ(cpvn_extract_video_ids(NULL, ids, 4), -1, "extract_ids NULL json");
+        ASSERT_INT_EQ(cpvn_extract_video_ids(json, NULL, 4), -1, "extract_ids NULL out");
+        ASSERT_INT_EQ(cpvn_extract_video_ids(json, ids, 0), -1, "extract_ids max_ids=0");
+        ASSERT_INT_EQ(cpvn_extract_video_ids("{\"none\":1}", ids, 4), 0, "extract_ids zero match");
+
+        n = cpvn_extract_video_ids(json, ids, 3);
+        ASSERT_INT_EQ(n, 3, "extract_ids cap=3 dedup");
+        ASSERT_STR_EQ(ids[0], "AAAAAAAAAAA", "extract_ids[0]");
+        ASSERT_STR_EQ(ids[1], "BBBBBBBBBBB", "extract_ids[1]");
+        ASSERT_STR_EQ(ids[2], "CCCCCCCCCCC", "extract_ids[2]");
+
+        n = cpvn_extract_video_ids(json, ids, 4);
+        ASSERT_INT_EQ(n, 4, "extract_ids cap=4 all distinct");
+        ASSERT_STR_EQ(ids[3], "DDDDDDDDDDD", "extract_ids[3]");
+
+        ASSERT_INT_EQ(cpvn_extract_first_video_id(json, first, sizeof(first)), 0, "first id ok");
+        ASSERT_STR_EQ(first, "AAAAAAAAAAA", "first id matches ids[0]");
+    }
+
+    /* v0.4.2 IPC flags: prefer youtubemusic:// (0x0F) */
+    {
+        uint64_t hi = 0, lo = 0;
+        char vid[CPVN_YTM_VIDEO_ID_LEN + 1];
+        uint16_t seq = 0;
+        uint8_t flags = 0;
+        uint8_t status = 0, method = 0;
+        uint32_t detail = 0;
+        uint8_t v042_flags = (uint8_t)(CPVN_YTM_DEFAULT_FLAGS | CPVN_YTM_FLAG_PREFER_YTM_SCHEME);
+        ASSERT_INT_EQ((int)v042_flags, 0x0F, "v042 prefer_ytm flags 0x0F");
+        ASSERT_INT_EQ(cpvn_pack_ytm_ipc("npFLaV5u3nk", 77u, v042_flags, &hi, &lo), 0, "pack v042 flags");
+        ASSERT_INT_EQ(cpvn_unpack_ytm_ipc(hi, lo, vid, sizeof(vid), &seq, &flags), 0, "unpack v042 flags");
+        ASSERT_STR_EQ(vid, "npFLaV5u3nk", "v042 vid roundtrip");
+        ASSERT_INT_EQ((int)flags, 0x0F, "v042 flags roundtrip");
+        ASSERT_TRUE((flags & CPVN_YTM_FLAG_PREFER_YTM_SCHEME) != 0, "prefer ytm flag set");
+
+        ASSERT_INT_EQ(cpvn_unpack_ytm_ack(
+                          cpvn_pack_ytm_ack(77u, CPVN_YTM_STATUS_OK, CPVN_YTM_METHOD_APPLINK_YTM, CPVN_YTM_DETAIL_DELEGATE_OK),
+                          &seq, &status, &method, &detail),
+                      0,
+                      "v042 applink_ytm ack unpack");
+        ASSERT_INT_EQ((int)method, (int)CPVN_YTM_METHOD_APPLINK_YTM, "v042 ack method applink_ytm");
+    }
+}
+
 int main(void) {
     test_navigation_intents();
     test_nav_stop_intents();
@@ -1153,7 +1268,7 @@ int main(void) {
     test_v040_media_and_nav_stop_expanded();
     test_v040_negative_phone_calls();
     test_v041_ytm_ipc();
-
+    test_v042_genre_mix_and_multi_video_ids();
 
     if (g_tests_failed > 0) {
         fprintf(stderr, "FAILED: %d/%d assertions failed\n", g_tests_failed, g_tests_run);

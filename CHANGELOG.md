@@ -2,6 +2,31 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.4.2] - 2026-12-28
+
+### Added
+- **Genre/mood/mix detection and multi-result extraction (`core/vn_voice_core.h`, `core/vn_voice_core.c`):**
+  - Added `cpvn_is_genre_mix_query()` with expanded Vietnamese/English genre, mood, and mix/collection tables (`nhạc remix`, `nhạc trữ tình`, `nhạc bolero`, `nhạc trẻ`, `nhạc trịnh`, `liên khúc`, `tuyển tập`, `nonstop`, etc.).
+  - Added `cpvn_extract_video_ids()` returning up to `max_ids` distinct valid 11-char YouTube video IDs; `cpvn_extract_first_video_id()` now delegates to it.
+- **Anti-repeat rotation & genre-aware InnerTube lookup (`daemon/CPVNVoiceEngine.m`):**
+  - Added `lookupVideoIdsForQuery:songsOnly:maxCount:` and LRU per-query anti-repeat rotation (up to 8 recent IDs per query, 32 tracked queries).
+  - Genre/mix queries search unfiltered (`songs_only=0`) first for full-length compilations/mixes; specific song/artist queries keep `songs_only=1` first.
+- **Split-dashboard preservation (`daemon/CPVNVoiceEngine.h`, `daemon/CPVNVoiceEngine.m`):**
+  - Added `keep_split_dashboard` config flag (default `YES`) skipping CarPlay full-screen focus switching after YouTube Music playback starts.
+- **Read-only `CarPlay.app` diagnostics for Step 2 (`tweak/CarPlayVNVoiceProbe.m`):**
+  - Extended `carplay_dump` JSON report with read-only `diagnostics` (dashboard/env classes, scene activation state, screen bounds/nativeBounds/scale, right-hand-drive flags, scene windows, bounded view-controller tree, and key CarPlay layout class presence) plus a concise `CARPLAY_DUMP_DIAG` probe log line.
+
+### Changed
+- **Prefer `youtubemusic://` scheme & cut retry delay (`daemon/CPVNVoiceEngine.m`, `tweak/CarPlayVNVoiceProbe.m`):**
+  - Daemon now sends `CPVN_YTM_FLAG_PREFER_YTM_SCHEME` (`flags=0x0F`) and builds `youtubemusic://` URLs ahead of `vnd.youtube.music://`.
+  - Tightened in-process verification timer from `1.8s` to `1.2s` when `prefer_ytm` is set, and logged `prefer_ytm`, `primary_method`, `verify_delay`, and `elapsed_ms`.
+
+### Fixed
+- **Cold-start `YTM_BRIDGE` race (`tweak/CarPlayVNVoiceProbe.m`, `daemon/CPVNVoiceEngine.m`):**
+  - Registered Darwin-notify tokens and `CPVN_NOTIFY_YTM_OPENURL` listener immediately on main queue in the YouTube Music constructor (removing the `0.8s` registration delay); hooks install at `0.15s` with `delta_ms` timing logs.
+  - Added cold-start delegate wait (`attempt < 10`, `0.20s` interval) without poisoning `gYTMLastHandledSeq` when `UIApplication.delegate` is not yet ready.
+  - Shortened daemon initial wait (`1.2s` -> `0.9s`) and tightened cold-start re-post cadence (`500ms`/`3.0s` -> `250ms`/`5.0s`).
+
 ## [0.4.1] - 2026-12-27
 
 ### Added

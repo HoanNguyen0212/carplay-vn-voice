@@ -52,6 +52,7 @@ typedef struct {
     char ytmCarBridgeBundleID[128];
     char carBridgePortalBundleID[128];
     BOOL ytmOpenCarBridgePortal;
+    BOOL keepSplitDashboard;
     double volumeStep;
 } CPVNConfig;
 

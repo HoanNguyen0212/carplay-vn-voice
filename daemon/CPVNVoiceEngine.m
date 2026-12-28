@@ -22,7 +22,7 @@
 #define M_PI 3.14159265358979323846
 #endif
 
-NSString *const CPVNVersionString = @"0.4.1";
+NSString *const CPVNVersionString = @"0.4.2";
 NSString *const CPVNPrefsPath = @"/var/jb/var/mobile/Library/Preferences/com.hoan.carplayvnvoice.plist";
 NSString *const CPVNStatePath = @"/var/jb/tmp/carplay-vn-voice-state.json";
 NSString *const CPVNLogPath = @"/var/jb/tmp/carplay-vn-voice-daemon.log";
@@ -219,6 +219,7 @@ CPVNConfig CPVNDefaultConfig(void) {
     cfg.ytmCarBridgeBundleID[0] = '\0';
     cfg.carBridgePortalBundleID[0] = '\0';
     cfg.ytmOpenCarBridgePortal = YES;
+    cfg.keepSplitDashboard = YES;
     cfg.volumeStep = 0.15;
     return cfg;
 }
@@ -242,6 +243,7 @@ NSDictionary<NSString *, id> *CPVNConfigToDict(const CPVNConfig *cfg) {
         @"ytm_carbridge_bundle_id": [NSString stringWithUTF8String:cfg->ytmCarBridgeBundleID] ?: @"",
         @"carbridge_portal_bundle_id": [NSString stringWithUTF8String:cfg->carBridgePortalBundleID] ?: @"",
         @"ytm_open_carbridge_portal": @(cfg->ytmOpenCarBridgePortal),
+        @"keep_split_dashboard": @(cfg->keepSplitDashboard),
         @"volume_step": @(cfg->volumeStep)
     };
 }
@@ -475,6 +477,8 @@ typedef NS_ENUM(NSInteger, CPVNVoiceState) {
 @property (nonatomic, assign) int ytmVidLoToken;
 @property (nonatomic, assign) int ytmOpenURLAckToken;
 @property (nonatomic, assign) uint16_t ytmSeq;
+@property (nonatomic, strong) NSMutableDictionary<NSString *, NSMutableArray<NSString *> *> *recentYTMByQuery;
+@property (nonatomic, strong) NSMutableArray<NSString *> *recentYTMQueryOrder;
 @property (nonatomic, assign) float lastNonZeroVolume;
 
 @property (nonatomic, strong, nullable) SFSpeechRecognizer *speechRecognizer;
@@ -527,6 +531,8 @@ typedef NS_ENUM(NSInteger, CPVNVoiceState) {
         _ytmOpenURLAckToken = NOTIFY_TOKEN_INVALID;
         _ytmSeq = (uint16_t)(CPVNUptimeMs() & 0xFFFFu);
         if (_ytmSeq == 0) _ytmSeq = 1;
+        _recentYTMByQuery = [NSMutableDictionary dictionary];
+        _recentYTMQueryOrder = [NSMutableArray array];
         _lastNonZeroVolume = 0.5f;
         _sttReplacements = @{};
         _placeAliases = @{};
@@ -712,6 +718,8 @@ static NSDictionary<NSString *, NSString *> *CPVNSanitizeStringDict(id raw, BOOL
             }
             v = dict[@"ytm_open_carbridge_portal"];
             if ([v respondsToSelector:@selector(boolValue)]) cfg.ytmOpenCarBridgePortal = [v boolValue];
+            v = dict[@"keep_split_dashboard"];
+            if ([v respondsToSelector:@selector(boolValue)]) cfg.keepSplitDashboard = [v boolValue];
             v = dict[@"volume_step"];
             if ([v respondsToSelector:@selector(doubleValue)]) {
                 double d = [v doubleValue];
@@ -1038,19 +1046,22 @@ static NSDictionary<NSString *, NSString *> *CPVNSanitizeStringDict(id raw, BOOL
     };
 }
 
-/* ---- InnerTube search ---- */
-- (nullable NSString *)lookupVideoIdForQuery:(NSString *)query songsOnly:(int)songsOnly {
-    if (!query || query.length == 0) {
-        return nil;
+/* ---- InnerTube search + anti-repeat rotation ---- */
+- (NSArray<NSString *> *)lookupVideoIdsForQuery:(NSString *)query
+                                      songsOnly:(int)songsOnly
+                                       maxCount:(NSUInteger)maxCount {
+    if (!query || query.length == 0 || maxCount == 0) {
+        return @[];
     }
+    NSUInteger capped = (maxCount > 16u) ? 16u : maxCount;
     char bodyBuf[2048];
     int bodyLen = cpvn_build_ytm_search_body(query.UTF8String, songsOnly, bodyBuf, sizeof(bodyBuf));
     if (bodyLen <= 0) {
-        return nil;
+        return @[];
     }
     NSURL *endpoint = [NSURL URLWithString:@"https://music.youtube.com/youtubei/v1/search?prettyPrint=false"];
     if (!endpoint) {
-        return nil;
+        return @[];
     }
     NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:endpoint
                                                        cachePolicy:NSURLRequestReloadIgnoringLocalCacheData
@@ -1088,21 +1099,96 @@ static NSDictionary<NSString *, NSString *> *CPVNSanitizeStringDict(id raw, BOOL
     if (timedOut != 0 || reqErr != nil || !respData || respData.length == 0 || httpCode < 200 || httpCode >= 300) {
         CPVNAppendLog([NSString stringWithFormat:@"innertube songs_only=%d ok=0 http=%ld timeout=%ld err=%ld",
                        songsOnly, (long)httpCode, timedOut, (long)(reqErr ? reqErr.code : 0)]);
-        return nil;
+        return @[];
     }
     NSString *jsonStr = [[NSString alloc] initWithData:respData encoding:NSUTF8StringEncoding];
     if (!jsonStr) {
-        return nil;
+        return @[];
     }
-    char vid[CPVN_VIDEO_ID_LEN + 1];
-    if (cpvn_extract_first_video_id(jsonStr.UTF8String, vid, sizeof(vid)) == 0) {
-        CPVNAppendLog([NSString stringWithFormat:@"innertube songs_only=%d ok=1 http=%ld bytes=%lu",
-                       songsOnly, (long)httpCode, (unsigned long)respData.length]);
-        return [NSString stringWithUTF8String:vid];
+    char ids[16][CPVN_VIDEO_ID_LEN + 1];
+    int found = cpvn_extract_video_ids(jsonStr.UTF8String, ids, (size_t)capped);
+    if (found > 0) {
+        NSMutableArray<NSString *> *out = [NSMutableArray arrayWithCapacity:(NSUInteger)found];
+        for (int i = 0; i < found; i++) {
+            NSString *s = [NSString stringWithUTF8String:ids[i]];
+            if (s.length == CPVN_VIDEO_ID_LEN) {
+                [out addObject:s];
+            }
+        }
+        CPVNAppendLog([NSString stringWithFormat:@"innertube songs_only=%d ok=1 http=%ld bytes=%lu count=%lu",
+                       songsOnly, (long)httpCode, (unsigned long)respData.length, (unsigned long)out.count]);
+        return out;
     }
     CPVNAppendLog([NSString stringWithFormat:@"innertube songs_only=%d ok=0 reason=no_video_id http=%ld bytes=%lu",
                    songsOnly, (long)httpCode, (unsigned long)respData.length]);
-    return nil;
+    return @[];
+}
+
+- (nullable NSString *)lookupVideoIdForQuery:(NSString *)query songsOnly:(int)songsOnly {
+    NSArray<NSString *> *ids = [self lookupVideoIdsForQuery:query songsOnly:songsOnly maxCount:1u];
+    return ids.firstObject;
+}
+
+- (nullable NSString *)pickRotatedVideoIdFromCandidates:(NSArray<NSString *> *)candidates
+                                               queryKey:(NSString *)queryKey {
+    if (!candidates || candidates.count == 0) {
+        return nil;
+    }
+    NSString *key = (queryKey && queryKey.length > 0) ? CPVNFoldLower(queryKey) : @"__default__";
+    if (!key || key.length == 0) {
+        key = @"__default__";
+    }
+    static const NSUInteger kMaxRecentPerQuery = 8u;
+    static const NSUInteger kMaxTrackedQueries = 32u;
+    @synchronized (self) {
+        if (!self.recentYTMByQuery) {
+            self.recentYTMByQuery = [NSMutableDictionary dictionary];
+        }
+        if (!self.recentYTMQueryOrder) {
+            self.recentYTMQueryOrder = [NSMutableArray array];
+        }
+        NSMutableArray<NSString *> *recent = self.recentYTMByQuery[key];
+        if (!recent) {
+            recent = [NSMutableArray array];
+            self.recentYTMByQuery[key] = recent;
+        }
+        NSString *picked = nil;
+        for (NSString *cand in candidates) {
+            if (![recent containsObject:cand]) {
+                picked = cand;
+                break;
+            }
+        }
+        if (!picked) {
+            /* All candidates were seen recently: pick the least-recently-played one */
+            NSUInteger oldestIdx = NSNotFound;
+            for (NSString *cand in candidates) {
+                NSUInteger idx = [recent indexOfObject:cand];
+                if (idx != NSNotFound && (oldestIdx == NSNotFound || idx < oldestIdx)) {
+                    oldestIdx = idx;
+                    picked = cand;
+                }
+            }
+        }
+        if (!picked) {
+            picked = candidates.firstObject;
+        }
+        [recent removeObject:picked];
+        [recent addObject:picked];
+        while (recent.count > kMaxRecentPerQuery) {
+            [recent removeObjectAtIndex:0];
+        }
+        [self.recentYTMQueryOrder removeObject:key];
+        [self.recentYTMQueryOrder addObject:key];
+        while (self.recentYTMQueryOrder.count > kMaxTrackedQueries) {
+            NSString *evict = self.recentYTMQueryOrder.firstObject;
+            [self.recentYTMQueryOrder removeObjectAtIndex:0];
+            if (evict) {
+                [self.recentYTMByQuery removeObjectForKey:evict];
+            }
+        }
+        return picked;
+    }
 }
 
 /* ---- CarPlay HUD IPC writer ---- */
@@ -1833,7 +1919,7 @@ static NSString *CPVNExtractVideoIDFromURL(NSURL *url) {
         };
     }
 
-    uint8_t flags = CPVN_YTM_DEFAULT_FLAGS; /* 0x0D: radio | force_play_if_paused | allow_fallback_urls */
+    uint8_t flags = (uint8_t)(CPVN_YTM_DEFAULT_FLAGS | CPVN_YTM_FLAG_PREFER_YTM_SCHEME); /* 0x0F: prefer youtubemusic:// + radio + force_play + fallback */
     uint64_t hi = 0;
     uint64_t lo = 0;
     if (cpvn_pack_ytm_ipc(vidCStr, seq, flags, &hi, &lo) != 0) {
@@ -1863,14 +1949,15 @@ static NSString *CPVNExtractVideoIDFromURL(NSURL *url) {
         };
     }
 
+    double startMono = CPVNMonotonicSeconds();
     BOOL gotAck = NO;
     BOOL woke = NO;
     uint8_t ackStatus = 0;
     uint8_t ackMethod = 0;
     uint32_t ackDetail = 0;
 
-    /* Initial wait: up to 1.2s (30ms poll) for running YouTube Music process */
-    double deadline = CPVNMonotonicSeconds() + 1.20;
+    /* Initial wait: up to 0.9s (30ms poll) for running YouTube Music process */
+    double deadline = CPVNMonotonicSeconds() + 0.90;
     while (CPVNMonotonicSeconds() < deadline) {
         usleep(30000);
         uint64_t ackState = 0;
@@ -1889,7 +1976,7 @@ static NSString *CPVNExtractVideoIDFromURL(NSURL *url) {
         }
     }
 
-    /* Cold-start wake + retry up to 3.0s (re-posting every 500ms) */
+    /* Cold-start wake + retry up to 5.0s (re-posting every 250ms) */
     if (!gotAck) {
         woke = YES;
         NSDictionary *wakeRes = [self requestCarPlayOpenApp:@"com.google.ios.youtubemusic"];
@@ -1897,18 +1984,18 @@ static NSString *CPVNExtractVideoIDFromURL(NSURL *url) {
         if (!wakeOk && urlStr.length > 0) {
             NSURL *fbUrl = [NSURL URLWithString:urlStr];
             if (fbUrl) {
-                (void)[self dispatchURLOnPhone:fbUrl scheme:scheme ?: @"vnd.youtube.music"];
+                (void)[self dispatchURLOnPhone:fbUrl scheme:scheme ?: @"youtubemusic"];
             }
         }
-        double retryEnd = CPVNMonotonicSeconds() + 3.00;
-        double nextPost = CPVNMonotonicSeconds() + 0.50;
+        double retryEnd = CPVNMonotonicSeconds() + 5.00;
+        double nextPost = CPVNMonotonicSeconds() + 0.25;
         while (CPVNMonotonicSeconds() < retryEnd) {
             double now = CPVNMonotonicSeconds();
             if (now >= nextPost) {
                 (void)notify_set_state(hiTok, hi);
                 (void)notify_set_state(loTok, lo);
                 (void)notify_post(CPVNNotifyYTMOpenURL);
-                nextPost = now + 0.50;
+                nextPost = now + 0.25;
             }
             usleep(30000);
             uint64_t ackState = 0;
@@ -1928,25 +2015,32 @@ static NSString *CPVNExtractVideoIDFromURL(NSURL *url) {
         }
     }
 
+    int elapsedMs = (int)((CPVNMonotonicSeconds() - startMono) * 1000.0);
+    if (elapsedMs < 0) elapsedMs = 0;
     BOOL ok = (gotAck && ackStatus == CPVN_YTM_STATUS_OK);
-    CPVNAppendLog([NSString stringWithFormat:@"ytm_inprocess seq=%u vid=%@ ok=%d status=%u method=%u detail=0x%08x woke=%d",
-                   seq, videoId, ok ? 1 : 0, ackStatus, ackMethod, ackDetail, woke ? 1 : 0]);
+    CPVNAppendLog([NSString stringWithFormat:@"ytm_inprocess seq=%u vid=%@ ok=%d status=%u method=%u detail=0x%08x woke=%d prefer_ytm=1 elapsed_ms=%d",
+                   seq, videoId, ok ? 1 : 0, ackStatus, ackMethod, ackDetail, woke ? 1 : 0, elapsedMs]);
 
     NSMutableDictionary<NSString *, id> *res = [@{
         @"ok": @(ok),
         @"method": @"ytm_inprocess",
         @"ytm_route_mode": @"ytm_inprocess",
-        @"scheme": scheme ?: @"vnd.youtube.music",
+        @"scheme": scheme ?: @"youtubemusic",
         @"video_id": videoId,
         @"seq": @(seq),
         @"status": @(ackStatus),
         @"method_code": @(ackMethod),
         @"detail_flags": @(ackDetail),
-        @"woke": @(woke)
+        @"woke": @(woke),
+        @"prefer_ytm": @YES,
+        @"elapsed_ms": @(elapsedMs)
     } mutableCopy];
 
     if (ok) {
-        if (cfg && cfg->ytmOpenCarBridgePortal) {
+        if (cfg && cfg->keepSplitDashboard) {
+            res[@"carplay_focus_skipped"] = @"keep_split_dashboard";
+            CPVNAppendLog([NSString stringWithFormat:@"ytm_focus_skipped seq=%u reason=keep_split_dashboard", seq]);
+        } else if (cfg && cfg->ytmOpenCarBridgePortal) {
             usleep(250000);
             NSString *focusScheme = ([scheme isEqualToString:@"youtube"] || [scheme isEqualToString:@"vnd.youtube"])
                 ? @"youtube"
@@ -2046,10 +2140,14 @@ static NSString *CPVNExtractVideoIDFromURL(NSURL *url) {
             /* Step 3: fallback to phone openURL + CarBridge focus (e.g. CarPlay disconnected or app not bridged) */
             NSMutableDictionary *phoneRes = [[self dispatchURLOnPhone:url scheme:scheme] mutableCopy];
             phoneRes[@"ytm_route_mode"] = routeMode;
-            if ([phoneRes[@"ok"] boolValue] && cfg.ytmOpenCarBridgePortal) {
-                usleep(250000);
-                NSDictionary *focusRes = [self requestCarPlayFocusForScheme:focusScheme];
-                phoneRes[@"carplay_focus"] = focusRes;
+            if ([phoneRes[@"ok"] boolValue]) {
+                if (isYTMMusic && cfg.keepSplitDashboard) {
+                    phoneRes[@"carplay_focus_skipped"] = @"keep_split_dashboard";
+                } else if (cfg.ytmOpenCarBridgePortal) {
+                    usleep(250000);
+                    NSDictionary *focusRes = [self requestCarPlayFocusForScheme:focusScheme];
+                    phoneRes[@"carplay_focus"] = focusRes;
+                }
             }
             return phoneRes;
         }
@@ -2633,28 +2731,46 @@ static void CPVNErrorHudAndVoice(NSString *reason, NSString **outHudTitle, NSStr
         }
 
         case CPVN_INTENT_PLAY_YTMUSIC: {
-            NSString *videoId = [self lookupVideoIdForQuery:query songsOnly:1];
-            if (!videoId) {
-                videoId = [self lookupVideoIdForQuery:query songsOnly:0];
+            BOOL isGenreMix = (cpvn_is_genre_mix_query(query.UTF8String) != 0);
+            NSUInteger maxCandidates = isGenreMix ? 12u : 8u;
+            NSArray<NSString *> *candidates = nil;
+            if (isGenreMix) {
+                /* Genre/mood/collection queries: search unfiltered first for long mixes/compilations */
+                candidates = [self lookupVideoIdsForQuery:query songsOnly:0 maxCount:maxCandidates];
+                if (candidates.count == 0) {
+                    candidates = [self lookupVideoIdsForQuery:query songsOnly:1 maxCount:maxCandidates];
+                }
+            } else {
+                candidates = [self lookupVideoIdsForQuery:query songsOnly:1 maxCount:maxCandidates];
+                if (candidates.count == 0) {
+                    candidates = [self lookupVideoIdsForQuery:query songsOnly:0 maxCount:maxCandidates];
+                }
             }
+            NSString *videoId = [self pickRotatedVideoIdFromCandidates:candidates queryKey:query];
             res[@"lookup_attempted"] = @YES;
             res[@"lookup_ok"] = @(videoId != nil);
+            res[@"genre_mix"] = @(isGenreMix);
+            res[@"candidates_count"] = @(candidates.count);
             if (!videoId) {
                 res[@"ok"] = @NO;
                 res[@"reason"] = @"video_not_found";
                 return res;
             }
+            BOOL hasYtm = CPVNCanOpenSchemeViaWorkspace(@"youtubemusic");
             BOOL hasVndYtm = CPVNCanOpenSchemeViaWorkspace(@"vnd.youtube.music");
+            int useVndYtm = (!hasYtm && hasVndYtm) ? 1 : 0;
             char urlBuf[256];
-            if (cpvn_build_ytm_applink_url(videoId.UTF8String, hasVndYtm ? 1 : 0, 1, urlBuf, sizeof(urlBuf)) <= 0) {
+            if (cpvn_build_ytm_applink_url(videoId.UTF8String, useVndYtm, 1, urlBuf, sizeof(urlBuf)) <= 0) {
                 res[@"ok"] = @NO;
                 res[@"reason"] = @"ytm_url_build_failed";
                 return res;
             }
-            NSString *schemeStr = hasVndYtm ? @"vnd.youtube.music" : @"youtubemusic";
+            NSString *schemeStr = useVndYtm ? @"vnd.youtube.music" : @"youtubemusic";
             NSString *urlStr = [NSString stringWithUTF8String:urlBuf];
-            CPVNAppendLog([NSString stringWithFormat:@"ytm_resolved video_id=%@ scheme=%@ radio=1", videoId, schemeStr]);
+            CPVNAppendLog([NSString stringWithFormat:@"ytm_resolved video_id=%@ scheme=%@ radio=1 genre_mix=%d candidates=%lu prefer_ytm=%d",
+                           videoId, schemeStr, isGenreMix ? 1 : 0, (unsigned long)candidates.count, useVndYtm ? 0 : 1]);
             res[@"video_id"] = videoId;
+            res[@"prefer_ytm"] = @(useVndYtm == 0);
             res[@"resolved_url"] = urlStr ?: [NSNull null];
             res[@"ok"] = @YES;
             if (outDeferAudio) *outDeferAudio = YES;
@@ -2672,6 +2788,7 @@ static void CPVNErrorHudAndVoice(NSString *reason, NSString **outHudTitle, NSStr
             }
             BOOL hasVndYt = CPVNCanOpenSchemeViaWorkspace(@"vnd.youtube");
             BOOL hasYouTube = CPVNCanOpenSchemeViaWorkspace(@"youtube");
+            BOOL hasYtm = CPVNCanOpenSchemeViaWorkspace(@"youtubemusic");
             BOOL hasVndYtm = CPVNCanOpenSchemeViaWorkspace(@"vnd.youtube.music");
             char urlBuf[256];
             int n = -1;
@@ -2686,8 +2803,9 @@ static void CPVNErrorHudAndVoice(NSString *reason, NSString **outHudTitle, NSStr
                 schemeStr = @"youtube";
                 radioFlag = 0;
             } else {
-                n = cpvn_build_ytm_applink_url(videoId.UTF8String, hasVndYtm ? 1 : 0, 1, urlBuf, sizeof(urlBuf));
-                schemeStr = hasVndYtm ? @"vnd.youtube.music" : @"youtubemusic";
+                int useVndYtm = (!hasYtm && hasVndYtm) ? 1 : 0;
+                n = cpvn_build_ytm_applink_url(videoId.UTF8String, useVndYtm, 1, urlBuf, sizeof(urlBuf));
+                schemeStr = useVndYtm ? @"vnd.youtube.music" : @"youtubemusic";
                 radioFlag = 1;
             }
             if (n <= 0) {

@@ -1171,6 +1171,12 @@ static const char *const CPVN_MUSIC_GENRES[] = {
     "thieu nhi", "thiếu nhi",
     "cach mang", "cách mạng",
     "dan ca", "dân ca",
+    "tien chien", "tiền chiến",
+    "hai ngoai", "hải ngoại",
+    "cai luong", "cải lương",
+    "tan co", "tân cổ",
+    "phong tra", "phòng trà",
+    "nhac viet", "nhạc việt",
     "lai xe", "lái xe",
     "thu gian", "thư giãn",
     "tap trung", "tập trung",
@@ -1180,14 +1186,66 @@ static const char *const CPVN_MUSIC_GENRES[] = {
     "giang sinh", "giáng sinh",
     "ru ngu", "ru ngủ",
     "khong gian", "không gian",
+    "deep house", "bossa nova", "hip hop", "hiphop",
+    "nonstop", "non-stop", "non stop",
+    "compilation", "mixtape", "mashup",
     "vinahouse", "acoustic", "bolero", "ballad", "karaoke",
-    "guitar", "piano", "remix", "lofi", "lo-fi", "chill",
-    "tiktok", "thien", "thiền", "noel", "jazz", "rock",
+    "saxophone", "classical", "ambient", "trance", "techno",
+    "guitar", "piano", "violin", "cello", "remix", "lofi", "lo-fi", "chill",
+    "tiktok", "thien", "thiền", "noel", "jazz", "rock", "blues", "country",
+    "indie", "r&b", "rnb", "dj",
     "buon", "buồn", "vang", "vàng", "xuan", "xuân",
     "song", "sống", "tre", "trẻ", "nhe", "nhẹ", "hoa", "hòa",
     "han", "hàn", "xua", "xưa", "moi", "mới", "tet", "tết",
     "mua", "mưa", "san", "sàn", "do", "đỏ", "cu", "cũ",
     "vui", "hot", "edm", "pop", "bar", "8x", "9x"
+};
+
+/* Collection/mix starters recognized as genre/mix queries with or without 'nhạc '. */
+static const char *const CPVN_GENRE_MIX_STARTERS[] = {
+    "lien khuc", "liên khúc",
+    "tuyen tap", "tuyển tập",
+    "tuyen chon", "tuyển chọn",
+    "nonstop", "non-stop", "non stop",
+    "compilation", "mixtape", "mashup", "playlist",
+    "top hits", "top hit",
+    "nhac hay", "nhạc hay"
+};
+
+/* Unambiguous standalone genre/style cues (safe without leading 'nhạc '). */
+static const char *const CPVN_STANDALONE_GENRES[] = {
+    "khong loi", "không lời",
+    "soi dong", "sôi động",
+    "tru tinh", "trữ tình",
+    "que huong", "quê hương",
+    "thieu nhi", "thiếu nhi",
+    "cach mang", "cách mạng",
+    "dan ca", "dân ca",
+    "tien chien", "tiền chiến",
+    "hai ngoai", "hải ngoại",
+    "cai luong", "cải lương",
+    "tan co", "tân cổ",
+    "phong tra", "phòng trà",
+    "thu gian", "thư giãn",
+    "tap trung", "tập trung",
+    "au my", "âu mỹ",
+    "co dien", "cổ điển",
+    "giang sinh", "giáng sinh",
+    "ru ngu", "ru ngủ",
+    "deep house", "bossa nova", "hip hop", "hiphop",
+    "vinahouse", "acoustic", "bolero", "ballad", "karaoke",
+    "saxophone", "classical", "ambient", "trance", "techno",
+    "guitar", "piano", "violin", "cello", "remix", "lofi", "lo-fi", "chill",
+    "jazz", "rock", "blues", "country", "indie", "edm", "pop", "r&b", "rnb", "dj",
+    "trinh", "trịnh"
+};
+
+/* Keywords that mark a mix compilation even when placed mid/end of query. */
+static const char *const CPVN_GENRE_MIX_CONTAINS[] = {
+    "lien khuc", "liên khúc",
+    "tuyen tap", "tuyển tập",
+    "nonstop", "non-stop", "non stop",
+    "mixtape", "mashup", "compilation"
 };
 
 /* Leading navigation fillers stripped from extracted query (if remainder is non-empty). */
@@ -1506,6 +1564,81 @@ static int cpvn_is_music_genre_query(const char *query) {
     }
     for (i = 0; i < sizeof(CPVN_MUSIC_GENRES) / sizeof(CPVN_MUSIC_GENRES[0]); ++i) {
         if (cpvn_starts_with_word(norm, (size_t)nlen, CPVN_MUSIC_GENRES[i])) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+int cpvn_is_genre_mix_query(const char *query) {
+    char norm[CPVN_MAX_QUERY_LEN];
+    size_t orig_end_map[CPVN_MAX_QUERY_LEN];
+    int nlen;
+    size_t ulen;
+    size_t i;
+    const char *rest;
+    size_t rest_len;
+    int has_nhac_prefix = 0;
+
+    if (query == NULL || query[0] == '\0') {
+        return 0;
+    }
+    nlen = cpvn_normalize_with_map(query, strlen(query), norm, orig_end_map, sizeof(norm));
+    if (nlen <= 0) {
+        return 0;
+    }
+    ulen = (size_t)nlen;
+
+    for (i = 0; i < sizeof(CPVN_GENRE_MIX_STARTERS) / sizeof(CPVN_GENRE_MIX_STARTERS[0]); ++i) {
+        if (cpvn_starts_with_word(norm, ulen, CPVN_GENRE_MIX_STARTERS[i])) {
+            return 1;
+        }
+    }
+    for (i = 0; i < sizeof(CPVN_GENRE_MIX_CONTAINS) / sizeof(CPVN_GENRE_MIX_CONTAINS[0]); ++i) {
+        if (cpvn_contains_word_phrase(norm, ulen, CPVN_GENRE_MIX_CONTAINS[i])) {
+            return 1;
+        }
+    }
+
+    rest = norm;
+    rest_len = ulen;
+    if (ulen > 5 && strncmp(norm, "nhac ", 5) == 0) {
+        has_nhac_prefix = 1;
+        rest = norm + 5;
+        rest_len = ulen - 5;
+    } else if (ulen > 7 && strncmp(norm, "nhạc ", 7) == 0) {
+        has_nhac_prefix = 1;
+        rest = norm + 7;
+        rest_len = ulen - 7;
+    }
+
+    if (has_nhac_prefix) {
+        if (cpvn_starts_with_word(rest, rest_len, "trinh") ||
+            cpvn_starts_with_word(rest, rest_len, "trịnh") ||
+            cpvn_starts_with_word(rest, rest_len, "viet") ||
+            cpvn_starts_with_word(rest, rest_len, "việt")) {
+            return 1;
+        }
+        for (i = 0; i < sizeof(CPVN_GENRE_MIX_STARTERS) / sizeof(CPVN_GENRE_MIX_STARTERS[0]); ++i) {
+            if (cpvn_starts_with_word(rest, rest_len, CPVN_GENRE_MIX_STARTERS[i])) {
+                return 1;
+            }
+        }
+        for (i = 0; i < sizeof(CPVN_MUSIC_GENRES) / sizeof(CPVN_MUSIC_GENRES[0]); ++i) {
+            if (cpvn_starts_with_word(rest, rest_len, CPVN_MUSIC_GENRES[i])) {
+                return 1;
+            }
+        }
+        return 0;
+    }
+
+    for (i = 0; i < sizeof(CPVN_STANDALONE_GENRES) / sizeof(CPVN_STANDALONE_GENRES[0]); ++i) {
+        if (cpvn_starts_with_word(norm, ulen, CPVN_STANDALONE_GENRES[i])) {
+            return 1;
+        }
+    }
+    for (i = 0; i < sizeof(CPVN_MUSIC_GENRES) / sizeof(CPVN_MUSIC_GENRES[0]); ++i) {
+        if (strcmp(norm, CPVN_MUSIC_GENRES[i]) == 0) {
             return 1;
         }
     }
@@ -2516,17 +2649,19 @@ static int cpvn_is_valid_video_id(const char *id) {
     return id[CPVN_VIDEO_ID_LEN] == '\0';
 }
 
-int cpvn_extract_first_video_id(const char *json, char *video_id_out, size_t cap) {
+int cpvn_extract_video_ids(const char *json,
+                           char out_ids_flat[][CPVN_VIDEO_ID_LEN + 1],
+                           size_t max_ids) {
     static const char KEY[] = "\"videoId\"";
     const char *p;
+    size_t count = 0;
 
-    if (json == NULL || video_id_out == NULL || cap < CPVN_VIDEO_ID_LEN + 1) {
+    if (json == NULL || out_ids_flat == NULL || max_ids == 0) {
         return -1;
     }
-    video_id_out[0] = '\0';
 
     p = json;
-    while ((p = strstr(p, KEY)) != NULL) {
+    while ((p = strstr(p, KEY)) != NULL && count < max_ids) {
         const char *q = p + (sizeof(KEY) - 1);
         size_t i;
         int ok = 1;
@@ -2555,14 +2690,42 @@ int cpvn_extract_first_video_id(const char *json, char *video_id_out, size_t cap
             }
         }
         if (ok && q[CPVN_VIDEO_ID_LEN] == '"') {
-            memcpy(video_id_out, q, CPVN_VIDEO_ID_LEN);
-            video_id_out[CPVN_VIDEO_ID_LEN] = '\0';
-            return 0;
+            int dup = 0;
+            for (i = 0; i < count; ++i) {
+                if (memcmp(out_ids_flat[i], q, CPVN_VIDEO_ID_LEN) == 0) {
+                    dup = 1;
+                    break;
+                }
+            }
+            if (!dup) {
+                memcpy(out_ids_flat[count], q, CPVN_VIDEO_ID_LEN);
+                out_ids_flat[count][CPVN_VIDEO_ID_LEN] = '\0';
+                count++;
+            }
+            p = q + CPVN_VIDEO_ID_LEN + 1;
+            continue;
         }
 
         p = q;
     }
 
+    return (int)count;
+}
+
+int cpvn_extract_first_video_id(const char *json, char *video_id_out, size_t cap) {
+    char single[1][CPVN_VIDEO_ID_LEN + 1];
+    int n;
+
+    if (json == NULL || video_id_out == NULL || cap < CPVN_VIDEO_ID_LEN + 1) {
+        return -1;
+    }
+    video_id_out[0] = '\0';
+
+    n = cpvn_extract_video_ids(json, single, 1);
+    if (n == 1) {
+        memcpy(video_id_out, single[0], CPVN_VIDEO_ID_LEN + 1);
+        return 0;
+    }
     return -1;
 }
 

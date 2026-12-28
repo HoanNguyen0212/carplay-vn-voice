@@ -68,6 +68,22 @@ int cpvn_build_gmaps_url(const char *query, char *dst, size_t dst_cap);
 int cpvn_build_ytm_search_body(const char *query, int songs_only, char *dst, size_t dst_cap);
 
 /*
+ * Return 1 if the music query represents a Vietnamese genre/mood/collection/mix
+ * request (e.g. "nhạc remix", "nhạc bolero", "trịnh", "liên khúc ...",
+ * "tuyển tập ...", "nonstop ..."), or 0 for specific song/artist queries.
+ */
+int cpvn_is_genre_mix_query(const char *query);
+
+/*
+ * Extract up to max_ids distinct valid 11-character [A-Za-z0-9_-] "videoId"
+ * values from an InnerTube JSON response into out_ids_flat.
+ * Returns number of extracted IDs (0..max_ids), or -1 on invalid args.
+ */
+int cpvn_extract_video_ids(const char *json,
+                           char out_ids_flat[][CPVN_VIDEO_ID_LEN + 1],
+                           size_t max_ids);
+
+/*
  * Extract the first valid 11-character [A-Za-z0-9_-] "videoId" value from an
  * InnerTube JSON response.
  * Returns 0 on success, -1 if missing/invalid or cap < CPVN_VIDEO_ID_LEN + 1.

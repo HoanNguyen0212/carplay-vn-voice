@@ -16,7 +16,7 @@
 
 #include "../core/cpvn_ytm_ipc.h"
 
-#define CPVN_VERSION "0.4.1"
+#define CPVN_VERSION "0.4.2"
 #define CPVN_CARPLAY_BTN_STEERING 5
 #define CPVN_CARPLAY_BTN_LONGPRESS 6
 
@@ -3258,6 +3258,72 @@ static void cpvn_carplay_dump_ack(uint64_t seq, uint64_t code) {
     }
 }
 
+static NSDictionary *cpvn_diag_rect_dict(CGRect r) {
+    return @{
+        @"x": @(isfinite(r.origin.x) ? r.origin.x : 0.0),
+        @"y": @(isfinite(r.origin.y) ? r.origin.y : 0.0),
+        @"width": @(isfinite(r.size.width) ? r.size.width : 0.0),
+        @"height": @(isfinite(r.size.height) ? r.size.height : 0.0)
+    };
+}
+
+static NSDictionary *cpvn_diag_insets_dict(UIEdgeInsets e) {
+    return @{
+        @"top": @(isfinite(e.top) ? e.top : 0.0),
+        @"left": @(isfinite(e.left) ? e.left : 0.0),
+        @"bottom": @(isfinite(e.bottom) ? e.bottom : 0.0),
+        @"right": @(isfinite(e.right) ? e.right : 0.0)
+    };
+}
+
+static id cpvn_diag_safe_bool(id obj, NSString *selName) {
+    if (!obj || !selName) {
+        return [NSNull null];
+    }
+    BOOL val = NO;
+    if (cpvn_query_bool_getter(obj, selName, &val)) {
+        return @(val);
+    }
+    return [NSNull null];
+}
+
+static NSDictionary *cpvn_diag_vc_tree(UIViewController *vc, int depth, int *remaining) {
+    if (!vc || !remaining || *remaining <= 0) {
+        return nil;
+    }
+    (*remaining)--;
+    CGRect frame = CGRectZero;
+    UIEdgeInsets safe = UIEdgeInsetsZero;
+    BOOL hidden = NO;
+    @try {
+        if (vc.isViewLoaded && vc.view) {
+            frame = vc.view.frame;
+            hidden = vc.view.hidden;
+            safe = vc.view.safeAreaInsets;
+        }
+    } @catch (NSException *ex) { (void)ex; }
+    NSMutableDictionary *node = [@{
+        @"class": NSStringFromClass([vc class]) ?: @"?",
+        @"frame": cpvn_diag_rect_dict(frame),
+        @"hidden": @(hidden),
+        @"safe_area": cpvn_diag_insets_dict(safe)
+    } mutableCopy];
+    if (depth > 0 && *remaining > 0) {
+        NSMutableArray *children = [NSMutableArray array];
+        @try {
+            for (UIViewController *child in vc.childViewControllers) {
+                if (*remaining <= 0) break;
+                NSDictionary *childDict = cpvn_diag_vc_tree(child, depth - 1, remaining);
+                if (childDict) [children addObject:childDict];
+            }
+        } @catch (NSException *ex) { (void)ex; }
+        if (children.count > 0) {
+            node[@"children"] = children;
+        }
+    }
+    return node;
+}
+
 static void cpvn_handle_carplay_dump_notify(int token) {
     uint64_t seq = 0;
     (void)notify_get_state(token, &seq);
@@ -3341,27 +3407,117 @@ static void cpvn_handle_carplay_dump_notify(int token) {
         NSMutableSet<NSString *> *bridgedBundles = [NSMutableSet set];
         NSDictionary *cbPlists = cpvn_scan_carbridge_plists(bridgedBundles);
 
+        /* Read-only diagnostics for Step 2 (CarPlay split-dashboard geometry / windows / classes) */
+        NSString *dashClass = dashboard ? (NSStringFromClass([dashboard class]) ?: @"?") : @"nil";
+        NSString *envCfgClass = envCfg ? (NSStringFromClass([envCfg class]) ?: @"?") : @"nil";
+        NSMutableArray<NSDictionary *> *winEntries = [NSMutableArray array];
+        NSMutableArray<NSDictionary *> *vcTrees = [NSMutableArray array];
+        NSArray<UIWindow *> *sceneWindows = nil;
+        if (scene) {
+            @try {
+                sceneWindows = scene.windows;
+            } @catch (NSException *ex) { (void)ex; }
+        }
+        int vcBudget = 24;
+        if (sceneWindows) {
+            for (UIWindow *win in sceneWindows) {
+                UIEdgeInsets wSafe = UIEdgeInsetsZero;
+                NSString *rootCls = @"nil";
+                @try {
+                    wSafe = win.safeAreaInsets;
+                    if (win.rootViewController) {
+                        rootCls = NSStringFromClass([win.rootViewController class]) ?: @"?";
+                        if (vcBudget > 0 && !win.hidden) {
+                            NSDictionary *tree = cpvn_diag_vc_tree(win.rootViewController, 2, &vcBudget);
+                            if (tree) [vcTrees addObject:tree];
+                        }
+                    }
+                } @catch (NSException *ex) { (void)ex; }
+                [winEntries addObject:@{
+                    @"class": NSStringFromClass([win class]) ?: @"?",
+                    @"frame": cpvn_diag_rect_dict(win.frame),
+                    @"level": @(win.windowLevel),
+                    @"hidden": @(win.hidden),
+                    @"alpha": @(win.alpha),
+                    @"user_interaction_enabled": @(win.userInteractionEnabled),
+                    @"root_vc_class": rootCls,
+                    @"safe_area": cpvn_diag_insets_dict(wSafe)
+                }];
+            }
+        }
+
+        CGRect scrBounds = CGRectZero;
+        CGRect scrNativeBounds = CGRectZero;
+        CGFloat scrScale = 0.0;
+        NSInteger sceneActState = -1;
+        if (scene) {
+            sceneActState = (NSInteger)scene.activationState;
+            if (scene.screen) {
+                scrBounds = scene.screen.bounds;
+                scrNativeBounds = scene.screen.nativeBounds;
+                scrScale = scene.screen.scale;
+            }
+        }
+
+        static NSString *const kDiagClasses[] = {
+            @"CARDashboard",
+            @"CAREnvironmentConfiguration",
+            @"CARRootStatusBarViewController",
+            @"CARApplicationLibrary",
+            @"DBDashboard",
+            @"DBDashboardController",
+            @"DBDashboardHomeViewController",
+            @"DBAppDockViewController",
+            @"DBStatusBarViewController",
+            @"DBNotificationViewController",
+            @"DBNowPlayingWidgetViewController",
+            @"DBMapsWidgetViewController",
+            @"CRSUIWallpaper",
+            @"CPSWindow"
+        };
+        NSMutableDictionary<NSString *, NSNumber *> *keyClasses = [NSMutableDictionary dictionary];
+        for (size_t i = 0; i < sizeof(kDiagClasses) / sizeof(kDiagClasses[0]); ++i) {
+            NSString *cname = kDiagClasses[i];
+            keyClasses[cname] = @(NSClassFromString(cname) != nil);
+        }
+
+        NSDictionary *rhdFlags = @{
+            @"env_right_hand_drive": cpvn_diag_safe_bool(envCfg, @"rightHandDrive"),
+            @"env_is_right_hand_drive": cpvn_diag_safe_bool(envCfg, @"isRightHandDrive"),
+            @"env_is_connected": cpvn_diag_safe_bool(envCfg, @"isConnected"),
+            @"dash_right_hand_drive": cpvn_diag_safe_bool(dashboard, @"rightHandDrive"),
+            @"dash_is_right_hand_drive": cpvn_diag_safe_bool(dashboard, @"isRightHandDrive"),
+            @"dash_dock_enabled": cpvn_diag_safe_bool(dashboard, @"dockEnabled")
+        };
+
+        NSDictionary *diagnostics = @{
+            @"read_only": @YES,
+            @"dashboard_class": dashClass,
+            @"env_cfg_class": envCfgClass,
+            @"scene_activation_state": @(sceneActState),
+            @"screen_scale": @(scrScale),
+            @"screen_bounds": cpvn_diag_rect_dict(scrBounds),
+            @"screen_native_bounds": cpvn_diag_rect_dict(scrNativeBounds),
+            @"coordinate_bounds": cpvn_diag_rect_dict(bounds),
+            @"rhd_flags": rhdFlags,
+            @"windows_count": @(winEntries.count),
+            @"windows": winEntries,
+            @"vc_trees": vcTrees,
+            @"key_classes": keyClasses
+        };
+
         NSDictionary *report = @{
             @"version": @CPVN_VERSION,
             @"dashboard_present": @(dashboard != nil),
             @"window_scene_present": @(scene != nil),
-            @"screen_bounds": @{
-                @"x": @(bounds.origin.x),
-                @"y": @(bounds.origin.y),
-                @"width": @(bounds.size.width),
-                @"height": @(bounds.size.height)
-            },
-            @"status_bar_insets": @{
-                @"top": @(insets.top),
-                @"left": @(insets.left),
-                @"bottom": @(insets.bottom),
-                @"right": @(insets.right)
-            },
+            @"screen_bounds": cpvn_diag_rect_dict(bounds),
+            @"status_bar_insets": cpvn_diag_insets_dict(insets),
             @"window_levels": @{
                 @"status_bar": @(statusLvl),
                 @"notification": @(notifLvl),
                 @"hud": @(hudLvl)
             },
+            @"diagnostics": diagnostics,
             @"apps_count": @(apps.count),
             @"app_lib_count": @(appLibEntries.count),
             @"apps": apps,
@@ -3375,6 +3531,11 @@ static void cpvn_handle_carplay_dump_notify(int token) {
             @"carbridge_plists": cbPlists,
             @"carbridge_bridged_bundles": [[bridgedBundles allObjects] sortedArrayUsingSelector:@selector(compare:)]
         };
+        cpvn_log([NSString stringWithFormat:@"CARPLAY_DUMP_DIAG dash=%@ env=%@ act=%ld screen=%.0fx%.0f@%.1f insets={%.0f,%.0f,%.0f,%.0f} wins=%lu rhd=%@",
+                  dashClass, envCfgClass, (long)sceneActState,
+                  bounds.size.width, bounds.size.height, scrScale,
+                  insets.top, insets.left, insets.bottom, insets.right,
+                  (unsigned long)winEntries.count, rhdFlags[@"env_right_hand_drive"]]);
 
         NSData *json = [NSJSONSerialization dataWithJSONObject:report options:(NSJSONWritingPrettyPrinted | NSJSONWritingSortedKeys) error:nil];
         if (!json || json.length == 0) {
@@ -3525,6 +3686,7 @@ static uint16_t gYTMLastHandledSeq = 0;
 static uint8_t gYTMLastAckStatus = 0;
 static uint8_t gYTMLastAckMethod = 0;
 static uint32_t gYTMLastAckDetail = 0;
+static uint64_t gYTMCtorUptimeMs = 0;
 __weak static id gYTMCarPlayContentController = nil;
 
 static cpvn_ytm_app_openurl_imp_t gOrig_YTMApp_openURL = NULL;
@@ -3835,7 +3997,7 @@ static void hk_YTMCP_setRootTemplate(id self, SEL _cmd, id tpl) {
     }
 }
 
-static void cpvn_ytm_handle_openurl_notify(void) {
+static void cpvn_ytm_handle_openurl_notify_attempt(NSUInteger attempt) {
     if (gYTMVidHiToken == NOTIFY_TOKEN_INVALID || gYTMVidLoToken == NOTIFY_TOKEN_INVALID) {
         return;
     }
@@ -3866,6 +4028,27 @@ static void cpvn_ytm_handle_openurl_notify(void) {
         return;
     }
 
+    UIApplication *app = [UIApplication sharedApplication];
+    id delegate = app ? app.delegate : nil;
+    BOOL delegateReady = (delegate != nil && [delegate respondsToSelector:@selector(application:openURL:options:)]);
+    if (!delegateReady) {
+        /* Cold-start guard: do NOT poison gYTMLastHandledSeq while YTMAppDelegate is initializing */
+        if (attempt < 10u) {
+            cpvn_ytm_log([NSString stringWithFormat:@"YTM_DELEGATE_WAIT seq=%u vid=%s attempt=%lu", seq, vidBuf, (unsigned long)attempt]);
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.20 * NSEC_PER_SEC)),
+                           dispatch_get_main_queue(),
+                           ^{
+                               @autoreleasepool {
+                                   cpvn_ytm_handle_openurl_notify_attempt(attempt + 1u);
+                               }
+                           });
+            return;
+        }
+        cpvn_ytm_log([NSString stringWithFormat:@"YTM_DELEGATE_TIMEOUT seq=%u vid=%s attempts=%lu", seq, vidBuf, (unsigned long)attempt]);
+        cpvn_ytm_post_ack(seq, CPVN_YTM_STATUS_ERR, CPVN_YTM_METHOD_NONE, CPVN_YTM_DETAIL_NO_DELEGATE);
+        return;
+    }
+
     NSString *videoId = [NSString stringWithUTF8String:vidBuf];
     BOOL radio = (flags & CPVN_YTM_FLAG_RADIO) != 0;
     BOOL preferYTM = (flags & CPVN_YTM_FLAG_PREFER_YTM_SCHEME) != 0;
@@ -3878,9 +4061,7 @@ static void cpvn_ytm_handle_openurl_notify(void) {
     double beforeRate = 0.0;
     cpvn_ytm_snapshot_now_playing(&beforePresent, &beforeTitle, &beforeArtist, &beforeRate);
 
-    UIApplication *app = [UIApplication sharedApplication];
     UIApplicationState appState = app ? app.applicationState : UIApplicationStateBackground;
-    id delegate = app ? app.delegate : nil;
 
     uint32_t detailFlags = 0;
     if (appState == UIApplicationStateActive) {
@@ -3974,13 +4155,15 @@ static void cpvn_ytm_handle_openurl_notify(void) {
     gYTMLastAckDetail = detailFlags;
     cpvn_ytm_post_ack(seq, status, methodCode, detailFlags);
 
-    cpvn_ytm_log([NSString stringWithFormat:@"YTM_OPENURL seq=%u vid=%@ flags=0x%02x state=%@ before_title=\"%@\" before_artist=\"%@\" before_rate=%.2f ok=%d status=%u method=%u detail=0x%08x",
-                  seq, videoId, flags, cpvn_ytm_app_state_name(appState),
+    double verifyDelaySec = (primaryWasApplink && preferYTM) ? 1.2 : 1.8;
+    cpvn_ytm_log([NSString stringWithFormat:@"YTM_OPENURL seq=%u vid=%@ flags=0x%02x prefer_ytm=%d primary_method=%u verify_delay=%.1f state=%@ before_title=\"%@\" before_artist=\"%@\" before_rate=%.2f ok=%d status=%u method=%u detail=0x%08x",
+                  seq, videoId, flags, preferYTM ? 1 : 0, primaryMethod, verifyDelaySec,
+                  cpvn_ytm_app_state_name(appState),
                   beforeTitle, beforeArtist, beforeRate,
                   ok ? 1 : 0, status, methodCode, detailFlags]);
 
     NSString *savedBeforeTitle = [beforeTitle copy];
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.8 * NSEC_PER_SEC)),
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(verifyDelaySec * NSEC_PER_SEC)),
                    dispatch_get_main_queue(),
                    ^{
                        @autoreleasepool {
@@ -4054,7 +4237,43 @@ static void cpvn_ytm_handle_openurl_notify(void) {
                    });
 }
 
-static void cpvn_install_ytm_bridge(void) {
+static void cpvn_register_ytm_notify_bridge(void) {
+    static dispatch_once_t regOnceToken;
+    dispatch_once(&regOnceToken, ^{
+        int hiTok = NOTIFY_TOKEN_INVALID;
+        int loTok = NOTIFY_TOKEN_INVALID;
+        int ackTok = NOTIFY_TOKEN_INVALID;
+        if (notify_register_check(CPVN_NOTIFY_YTM_VID_HI, &hiTok) == NOTIFY_STATUS_OK) {
+            gYTMVidHiToken = hiTok;
+        }
+        if (notify_register_check(CPVN_NOTIFY_YTM_VID_LO, &loTok) == NOTIFY_STATUS_OK) {
+            gYTMVidLoToken = loTok;
+        }
+        if (notify_register_check(CPVN_NOTIFY_YTM_OPENURL_ACK, &ackTok) == NOTIFY_STATUS_OK) {
+            gYTMOpenURLAckToken = ackTok;
+        }
+
+        uint32_t rc = notify_register_dispatch(CPVN_NOTIFY_YTM_OPENURL,
+                                               &gYTMOpenURLNotifyToken,
+                                               dispatch_get_main_queue(),
+                                               ^(int token) {
+                                                   (void)token;
+                                                   @autoreleasepool {
+                                                       cpvn_ytm_handle_openurl_notify_attempt(0u);
+                                                   }
+                                               });
+        uint64_t nowMs = cpvn_uptime_ms();
+        uint64_t deltaMs = (gYTMCtorUptimeMs > 0 && nowMs >= gYTMCtorUptimeMs) ? (nowMs - gYTMCtorUptimeMs) : 0;
+        cpvn_ytm_log([NSString stringWithFormat:@"YTM_BRIDGE registered=%d rc=%u hi_ok=%d lo_ok=%d ack_ok=%d delta_ms=%llu",
+                      rc == NOTIFY_STATUS_OK ? 1 : 0, rc,
+                      gYTMVidHiToken != NOTIFY_TOKEN_INVALID ? 1 : 0,
+                      gYTMVidLoToken != NOTIFY_TOKEN_INVALID ? 1 : 0,
+                      gYTMOpenURLAckToken != NOTIFY_TOKEN_INVALID ? 1 : 0,
+                      (unsigned long long)deltaMs]);
+    });
+}
+
+static void cpvn_install_ytm_hooks(void) {
     cpvn_ytm_log([NSString stringWithFormat:@"INIT v%s ytm_inprocess_bridge=1", CPVN_VERSION]);
     cpvn_ytm_introspect_classes();
 
@@ -4098,33 +4317,10 @@ static void cpvn_install_ytm_bridge(void) {
                       pm != NULL ? 1 : 0, pm ? method_getNumberOfArguments(pm) : 0u]);
     }
 
-    int hiTok = NOTIFY_TOKEN_INVALID;
-    int loTok = NOTIFY_TOKEN_INVALID;
-    int ackTok = NOTIFY_TOKEN_INVALID;
-    if (notify_register_check(CPVN_NOTIFY_YTM_VID_HI, &hiTok) == NOTIFY_STATUS_OK) {
-        gYTMVidHiToken = hiTok;
-    }
-    if (notify_register_check(CPVN_NOTIFY_YTM_VID_LO, &loTok) == NOTIFY_STATUS_OK) {
-        gYTMVidLoToken = loTok;
-    }
-    if (notify_register_check(CPVN_NOTIFY_YTM_OPENURL_ACK, &ackTok) == NOTIFY_STATUS_OK) {
-        gYTMOpenURLAckToken = ackTok;
-    }
-
-    uint32_t rc = notify_register_dispatch(CPVN_NOTIFY_YTM_OPENURL,
-                                           &gYTMOpenURLNotifyToken,
-                                           dispatch_get_main_queue(),
-                                           ^(int token) {
-                                               (void)token;
-                                               @autoreleasepool {
-                                                   cpvn_ytm_handle_openurl_notify();
-                                               }
-                                           });
-    cpvn_ytm_log([NSString stringWithFormat:@"YTM_BRIDGE registered=%d rc=%u hi_ok=%d lo_ok=%d ack_ok=%d",
-                  rc == NOTIFY_STATUS_OK ? 1 : 0, rc,
-                  gYTMVidHiToken != NOTIFY_TOKEN_INVALID ? 1 : 0,
-                  gYTMVidLoToken != NOTIFY_TOKEN_INVALID ? 1 : 0,
-                  gYTMOpenURLAckToken != NOTIFY_TOKEN_INVALID ? 1 : 0]);
+    cpvn_register_ytm_notify_bridge();
+    uint64_t nowMs = cpvn_uptime_ms();
+    uint64_t deltaMs = (gYTMCtorUptimeMs > 0 && nowMs >= gYTMCtorUptimeMs) ? (nowMs - gYTMCtorUptimeMs) : 0;
+    cpvn_ytm_log([NSString stringWithFormat:@"YTM_HOOKS_READY delta_ms=%llu", (unsigned long long)deltaMs]);
 }
 
 __attribute__((constructor))
@@ -4137,14 +4333,21 @@ static void cpvn_probe_ctor(void) {
         gIsYouTubeMusic = [bundleID isEqualToString:@"com.google.ios.youtubemusic"];
 
         if (gIsYouTubeMusic) {
+            gYTMCtorUptimeMs = cpvn_uptime_ms();
             cpvn_ytm_resolve_log_path();
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.8 * NSEC_PER_SEC)),
+            /* Register Darwin-notify listener immediately on main queue for fast cold-start IPC */
+            dispatch_async(dispatch_get_main_queue(), ^{
+                @autoreleasepool {
+                    cpvn_register_ytm_notify_bridge();
+                }
+            });
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.15 * NSEC_PER_SEC)),
                            dispatch_get_main_queue(),
                            ^{
                                @autoreleasepool {
                                    static dispatch_once_t ytmOnceToken;
                                    dispatch_once(&ytmOnceToken, ^{
-                                       cpvn_install_ytm_bridge();
+                                       cpvn_install_ytm_hooks();
                                    });
                                }
                            });
